@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   hashPasscode,
   verifyPasscode,
+  isCompromisedDefaultPasscodeHash,
   generateSessionId,
   parseSessionCookie,
 } from './session-utils';
@@ -51,6 +52,20 @@ describe('verifyPasscode', () => {
 
   it('returns false for different length stored hash', async () => {
     expect(await verifyPasscode('user@test.com', '1234', 'short')).toBe(false);
+  });
+
+  it('rejects the publicly committed legacy default admin passcode hash', async () => {
+    const legacyHash =
+      '74be90edbcf3fe38027d7827de8ef1eeb949aac658607e78bb798774ca3e23a7:admin@cashclaw.app';
+    expect(isCompromisedDefaultPasscodeHash(legacyHash)).toBe(true);
+    expect(await verifyPasscode('admin@cashclaw.app', 'any-input', legacyHash)).toBe(false);
+  });
+});
+
+describe('isCompromisedDefaultPasscodeHash', () => {
+  it('returns false for freshly hashed non-default passcodes', async () => {
+    const hash = await hashPasscode('admin@cashclaw.app', 'unique-strong-passcode-99');
+    expect(isCompromisedDefaultPasscodeHash(hash)).toBe(false);
   });
 });
 
