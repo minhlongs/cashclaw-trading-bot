@@ -301,7 +301,7 @@ done
 # Login
 curl -X POST https://cashclaw.agencyos.network/api/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@cashclaw.app","passcode":"cashclaw2026"}' \
+  -d '{"email":"admin@cashclaw.app","passcode":"<ADMIN_PASSCODE>"}' \
   -c cookies.txt
 # Expected: {"ok":true,"user":{"id":"...","email":"admin@cashclaw.app"}}
 

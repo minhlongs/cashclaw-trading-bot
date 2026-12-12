@@ -14,19 +14,40 @@ export async function hashPasscode(email: string, passcode: string): Promise<str
   return `${hashHex}:${salt}`;
 }
 
+// Publicly committed legacy default admin passcode hash from migration 0003.
+// Must never be accepted for login; operators must rotate via scripts/seed-admin.ts.
+const COMPROMISED_DEFAULT_PASSCODE_HASHES = [
+  '74be90edbcf3fe38027d7827de8ef1eeb949aac658607e78bb798774ca3e23a7:admin@cashclaw.app',
+] as const;
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let result = 0;
+  for (let i = 0; i < a.length; i++) {
+    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return result === 0;
+}
+
+/**
+ * Returns true if a stored passcode hash matches a known publicly committed default.
+ */
+export function isCompromisedDefaultPasscodeHash(storedHash: string): boolean {
+  for (const compromised of COMPROMISED_DEFAULT_PASSCODE_HASHES) {
+    if (constantTimeEqual(storedHash, compromised)) return true;
+  }
+  return false;
+}
+
 /**
  * Verify a passcode against a stored hash.
  * Stored format: "hexhash:salt" where salt = email.
+ * Fails closed if the stored hash is a known publicly committed default.
  */
 export async function verifyPasscode(email: string, passcode: string, storedHash: string): Promise<boolean> {
+  if (isCompromisedDefaultPasscodeHash(storedHash)) return false;
   const expected = await hashPasscode(email, passcode);
-  // Constant-time comparison to prevent timing attacks.
-  if (expected.length !== storedHash.length) return false;
-  let result = 0;
-  for (let i = 0; i < expected.length; i++) {
-    result |= expected.charCodeAt(i) ^ storedHash.charCodeAt(i);
-  }
-  return result === 0;
+  return constantTimeEqual(expected, storedHash);
 }
 
 /**
