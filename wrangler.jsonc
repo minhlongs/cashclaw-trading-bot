@@ -24,15 +24,8 @@
 			"database_id": "c054f5a3-e7b9-42f0-88eb-dfffc4f8feae"
 		}
 	],
-	"r2_buckets": [
-		{
-			"binding": "NEXT_INC_CACHE_R2_BUCKET",
-			"bucket_name": "cashclaw-opennext-cache"
-		}
-	],
-	"images": {
-		"binding": "IMAGES"
-	},
+	// R2 + Images bindings removed 2026-12-14 (issue #88): zero callers in src/,
+	// next.config.mjs sets images.unoptimized=true, R2 not enabled on account.
 	// CORS — comma-separated allowed origins (set in production via Cloudflare dashboard)
 	"vars": {
 		"ALLOWED_ORIGINS": "https://cashclaw.pages.dev,http://localhost:3000",
