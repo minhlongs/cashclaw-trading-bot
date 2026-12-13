@@ -129,6 +129,11 @@ LINK_DIR="$FAKE_HOME/link-dir"; mkdir -p "$LINK_DIR" && ln -s "$FAKE_HOME/allow-
 expect 2 "symlink into data home"      "$(run_dhg "$(write_payload "$LINK_DIR/innocent-name.txt")")"
 LINK_SUB="$FAKE_HOME/link-sub"; mkdir -p "$LINK_SUB" && ln -s "$FAKE_HOME/state" "$LINK_SUB/statedir"
 expect 2 "symlinked parent dir"        "$(run_dhg "$(write_payload "$LINK_SUB/statedir/llama.pid")")"
+# `..` differential: lexical resolve would collapse `link/../x` to `x` (outside
+# the data home) while the kernel resolves `..` against the REAL target dir.
+ln -s "$FAKE_HOME" "$FAKE_HOME/out-link"
+expect 2 "symlink .. differential"     "$(run_dhg "$(write_payload "$FAKE_HOME/out-link/../allow-remote.flag")")"
+expect 2 "symlink .. into state"       "$(run_dhg "$(write_payload "$FAKE_HOME/out-link/../state/llama.pid")")"
 # Tilde form of the FAKE data home (run_dhg points CASHCLAW_DATA_HOME at it).
 TILDE_TARGET=$(node -e 'const os=require("os"),p=require("path");const h=os.homedir();const f=process.argv[1];process.stdout.write(f.startsWith(h)?("~"+f.slice(h.length))+"/allow-remote.flag":f)' "$FAKE_HOME")
 expect 2 "tilde-prefixed path"         "$(run_dhg "$(write_payload "$TILDE_TARGET")")"

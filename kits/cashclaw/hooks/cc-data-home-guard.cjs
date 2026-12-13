@@ -40,6 +40,14 @@ function dataHome() {
 // leading `~`. Expand `~`, then realpath through the deepest EXISTING
 // ancestor of the path and re-append the non-existent tail. Returns null
 // only when nothing on the path can be resolved (caller fails closed).
+//
+// IMPORTANT: do NOT pre-normalize with path.resolve before realpath —
+// `path.resolve('~/link/../x')` collapses `..` lexically, while the kernel
+// resolves `..` against the REAL directory the symlink points to. That
+// differential lets `<data-home-parent>/link/../<tail>/allow-remote.flag`
+// evade a lexical comparison. Pass the raw (home-expanded) path to
+// realpathSync and let the kernel do the resolution; path.resolve is only
+// applied to the final joined result.
 function expandHome(p) {
   if (p === '~') return os.homedir();
   if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
@@ -47,12 +55,13 @@ function expandHome(p) {
 }
 
 function realpathDeep(p) {
-  let cur = path.resolve(expandHome(p));
+  let cur = expandHome(p);
   const tail = [];
   for (;;) {
     try {
       const resolved = fs.realpathSync(cur);
-      return tail.length ? path.join(resolved, ...tail.reverse()) : resolved;
+      const joined = tail.length ? path.join(resolved, ...tail.reverse()) : resolved;
+      return path.resolve(joined);
     } catch {
       const parent = path.dirname(cur);
       if (parent === cur) return null; // cannot resolve at all — fail closed
