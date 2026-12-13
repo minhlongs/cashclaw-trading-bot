@@ -18,6 +18,8 @@
  *   cashclaw-metal doctor [--json]        Hardware, binaries, model, D1 state, ports, attach detection
  *   cashclaw-metal setup                  Provision state dirs, Spotlight guards, API key, kit, launchd agent
  *   cashclaw-metal start [--backend-only] Boot gateway (:8093) + app (:8787) + ticker; attach-or-boot :8090
+ *                                         --backend-only: ensure :8090 is up (boot if down), skip the rest
+ *                                         (this is the gateway's automatic wake path)
  *   cashclaw-metal stop                   Bootout launchd agent; stop ticker/app/gateway; :8090 only if booted
  *   cashclaw-metal restart                stop + start
  *   cashclaw-metal status [--json]        Live gateway/backend/app/ticker/D1/launchd health
@@ -118,8 +120,10 @@ function resolveConfig() {
       appPid: path.join(stateDir, 'app.pid'),
       tickerPid: path.join(stateDir, 'ticker.pid'),
       llamaPid: path.join(stateDir, 'llama.pid'),
+      supervisePid: path.join(stateDir, 'supervise.pid'),
       ownership: path.join(stateDir, 'llama-ownership.json'),
       startLock: path.join(stateDir, 'start-lock.json'),
+      bootLock: path.join(stateDir, 'boot.lock'),
       pauseFile: path.join(stateDir, 'pause.flag'),
       gatewayLog: path.join(stateDir, 'gateway.log'),
       backendLog: path.join(stateDir, 'backend.log'),
@@ -382,6 +386,8 @@ async function probeAppHealth(cfg) {
 function listProcsByRegex(re) {
   // Retry: under heavy load (load1 > 30 is common on this box during desk runs) a
   // single 3s ps timeout would silently report "no processes" and flip status to DOWN.
+  // Returns null ONLY when all 3 attempts failed — callers MUST treat null as
+  // "unknown" (fail closed: refuse to boot), never as "no processes".
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const out = execFileSync('ps', ['-axo', 'pid=,rss=,pcpu=,command='], {
@@ -408,7 +414,7 @@ function listProcsByRegex(re) {
       }
     }
   }
-  return [];
+  return null;
 }
 
 function findRunningLlamaPids(port) {
@@ -457,6 +463,54 @@ function writeOwnership(cfg, ownership) {
 function clearOwnership(cfg) {
   try {
     fs.unlinkSync(cfg.paths.ownership);
+  } catch {
+    // ignore
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process boot lock (finding 8): serializes the check-and-spawn window
+// in bootBackend so two concurrent starters (manual `start` + supervise loop +
+// gateway wake) can never both see "down" and both spawn a llama.
+// O_EXCL create is atomic; a lock whose holder is dead or older than 180s is
+// treated as stale and reclaimed.
+// ---------------------------------------------------------------------------
+function acquireBootLock(cfg) {
+  const lockFile = cfg.paths.bootLock;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      fs.writeSync(fd, `${JSON.stringify({ pid: process.pid, ts: Date.now() })}\n`);
+      fs.closeSync(fd);
+      return true;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      let stale = true;
+      try {
+        const data = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+        const pid = Number(data?.pid);
+        const ts = Number(data?.ts);
+        stale = !(
+          Number.isInteger(pid) && pid > 0 && isPidAlive(pid) &&
+          Number.isFinite(ts) && Date.now() - ts < 180_000
+        );
+      } catch {
+        stale = true;
+      }
+      if (!stale) return false; // another boot genuinely in flight
+      try {
+        fs.unlinkSync(lockFile);
+      } catch {
+        // lost the reclaim race — retry the atomic create once
+      }
+    }
+  }
+  return false;
+}
+
+function releaseBootLock(cfg) {
+  try {
+    fs.unlinkSync(cfg.paths.bootLock);
   } catch {
     // ignore
   }
@@ -602,6 +656,10 @@ function ensureLaunchAgentLoaded(cfg) {
 async function detectBackendMode(cfg) {
   const owner = readOwnership(cfg);
   const procs = findRunningLlamaPids(cfg.backendPort);
+  // ps failed 3x — we cannot tell "down" from "running". Fail closed as unknown.
+  if (procs === null) {
+    return { mode: 'unknown', pid: null, healthy: false, rssGb: 0 };
+  }
   const ownKey = readExpectedToken(cfg.apiKeyFile, '');
   const polykitKey = readExpectedToken(cfg.polykitApiKeyFile, '');
   const token = polykitKey || ownKey;
@@ -651,36 +709,55 @@ async function bootBackend(cfg) {
     throw new Error(`Cannot boot local backend: ${plan.reason}`);
   }
 
-  const existing = findRunningLlamaPids(cfg.backendPort);
-  if (existing.length > 0) {
-    throw new Error(`Port ${cfg.backendPort} already serving llama (pid ${existing[0].pid}); refusing to double-boot.`);
+  // Cross-process lock around the ENTIRE check-and-spawn window (finding 8):
+  // a concurrent starter must never slip between "port is free" and "llama exists".
+  if (!acquireBootLock(cfg)) {
+    throw new Error(
+      `Cannot boot backend :${cfg.backendPort}: another boot is in flight (lock ${cfg.paths.bootLock} held by a live process). Refusing to double-boot.`,
+    );
   }
-
-  console.log(`[cashclaw-metal] booting llama-server :${cfg.backendPort} (tier=${plan.tier}, model=${path.basename(modelPath)})`);
-  const child = spawnDetached(llamaBin, plan.args, { logFile: cfg.paths.backendLog });
-  writeSecureFile(cfg.paths.llamaPid, `${child.pid}\n`);
-  writeOwnership(cfg, { mode: 'booted', pid: child.pid });
-
-  const token = readExpectedToken(cfg.apiKeyFile, '');
-  for (let i = 0; i < 90; i++) {
-    await sleep(1000);
-    if (!isPidAlive(child.pid)) {
-      clearOwnership(cfg);
-      throw new Error(`llama-server exited during boot.\n--- backend.log tail ---\n${tailFile(cfg.paths.backendLog, 30)}`);
+  try {
+    const existing = findRunningLlamaPids(cfg.backendPort);
+    if (existing === null) {
+      throw new Error(
+        `Cannot boot backend :${cfg.backendPort}: ps failed after 3 attempts — cannot verify the port is free. Refusing to boot (fail closed).`,
+      );
     }
-    if (await isBackendHealthy(cfg, token)) {
-      console.log(`[cashclaw-metal] backend healthy on :${cfg.backendPort} (pid ${child.pid})`);
-      return child.pid;
+    if (existing.length > 0) {
+      throw new Error(`Port ${cfg.backendPort} already serving llama (pid ${existing[0].pid}); refusing to double-boot.`);
     }
+
+    console.log(`[cashclaw-metal] booting llama-server :${cfg.backendPort} (tier=${plan.tier}, model=${path.basename(modelPath)})`);
+    const child = spawnDetached(llamaBin, plan.args, { logFile: cfg.paths.backendLog });
+    writeSecureFile(cfg.paths.llamaPid, `${child.pid}\n`);
+    writeOwnership(cfg, { mode: 'booted', pid: child.pid });
+
+    const token = readExpectedToken(cfg.apiKeyFile, '');
+    for (let i = 0; i < 90; i++) {
+      await sleep(1000);
+      if (!isPidAlive(child.pid)) {
+        clearOwnership(cfg);
+        throw new Error(`llama-server exited during boot.\n--- backend.log tail ---\n${tailFile(cfg.paths.backendLog, 30)}`);
+      }
+      if (await isBackendHealthy(cfg, token)) {
+        console.log(`[cashclaw-metal] backend healthy on :${cfg.backendPort} (pid ${child.pid})`);
+        return child.pid;
+      }
+    }
+    clearOwnership(cfg);
+    throw new Error(
+      `llama-server did not become healthy within 90s.\n--- backend.log tail ---\n${tailFile(cfg.paths.backendLog, 30)}`,
+    );
+  } finally {
+    releaseBootLock(cfg);
   }
-  clearOwnership(cfg);
-  throw new Error(
-    `llama-server did not become healthy within 90s.\n--- backend.log tail ---\n${tailFile(cfg.paths.backendLog, 30)}`,
-  );
 }
 
 async function startGateway(cfg, upstreamTokenFile, { quiet = false } = {}) {
   const running = findRunningGatewayPids(cfg.gatewayPort);
+  if (running === null) {
+    throw new Error(`ps failed after 3 attempts — cannot verify whether a gateway is already running on :${cfg.gatewayPort}; refusing to spawn (fail closed).`);
+  }
   if (running.length > 0 && (await probeGatewayHealth(cfg))) {
     if (!quiet) console.log(`[cashclaw-metal] gateway already running on :${cfg.gatewayPort} (pid ${running[0].pid})`);
     return running[0].pid;
@@ -726,6 +803,9 @@ async function startApp(cfg, { quiet = false } = {}) {
     throw new Error(`.open-next/worker.js missing — run \`npm run build:worker\` in ${cfg.repoRoot} first.`);
   }
   const running = listProcsByRegex(new RegExp(`local-app-runner\\.mjs\\b.*--port\\s+${cfg.appPort}\\b`));
+  if (running === null) {
+    throw new Error(`ps failed after 3 attempts — cannot verify whether an app runner is already running on :${cfg.appPort}; refusing to spawn (fail closed).`);
+  }
   if (running.length > 0 && (await probeAppHealth(cfg))) {
     if (!quiet) console.log(`[cashclaw-metal] app already running on :${cfg.appPort} (pid ${running[0].pid})`);
     return running[0].pid;
@@ -754,7 +834,16 @@ async function startApp(cfg, { quiet = false } = {}) {
 }
 
 async function startTicker(cfg, { quiet = false } = {}) {
-  const running = listProcsByRegex(/local-cron-ticker\.mjs\b/);
+  // Scope the match to THIS repo's ticker script (finding 10): a bare
+  // /local-cron-ticker\.mjs/ would also match tickers from other checkouts,
+  // and a stale heartbeat here would kill them.
+  const tickerScriptRe = new RegExp(
+    `${cfg.paths.tickerScript.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+  );
+  const running = listProcsByRegex(tickerScriptRe);
+  if (running === null) {
+    throw new Error('ps failed after 3 attempts — cannot verify whether a ticker is already running; refusing to spawn (fail closed).');
+  }
   if (running.length > 0) {
     // Guard against stale heartbeat false-positives: a live ticker refreshes
     // ticker-heartbeat.json every tick (<= interval + tick timeout). If the heartbeat
@@ -807,10 +896,15 @@ async function cmdStart(cfg, opts = {}) {
   try {
     const backend = await detectBackendMode(cfg);
     let pid = backend.pid;
+    if (backend.mode === 'unknown') {
+      throw new Error(
+        `Backend state UNKNOWN on :${cfg.backendPort} (ps failed after 3 attempts). Refusing to boot or attach (fail closed); retry when the machine is less loaded.`,
+      );
+    }
     if (backend.mode === 'down') {
-      if (opts.backendOnly) {
-        throw new Error(`Backend :${cfg.backendPort} is down and --backend-only was passed; nothing to attach to.`);
-      }
+      // --backend-only means "ensure the backend is up (boot it if down), skip
+      // gateway/app/ticker" — this IS the gateway's wake path, so it must boot
+      // a down backend, not throw (finding 5).
       pid = await bootBackend(cfg);
       backend.mode = 'booted';
       backend.pid = pid;
@@ -848,6 +942,10 @@ async function cmdStart(cfg, opts = {}) {
 async function cmdSupervise(cfg) {
   ensureSecureDir(cfg.dataHome);
   ensureSecureDir(cfg.stateDir);
+  // Finding 7: publish our pid so `cmdStop` can wait for this loop to FULLY
+  // exit before killing children — an in-flight iteration (e.g. a 60s startApp
+  // health wait) would otherwise spawn new processes after the stop sweep.
+  writeSecureFile(cfg.paths.supervisePid, `${process.pid}\n`);
   let stopping = false;
   const onSignal = () => {
     stopping = true;
@@ -855,22 +953,37 @@ async function cmdSupervise(cfg) {
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
   console.log(`[cashclaw-metal] supervise loop started (pid ${process.pid}, check every 30s)`);
-  while (!stopping) {
-    try {
-      const backend = await detectBackendMode(cfg);
-      if (backend.mode === 'down') {
-        console.log(`[cashclaw-metal] supervise: backend :${cfg.backendPort} down — booting own llama`);
-        await bootBackend(cfg);
+  try {
+    while (!stopping) {
+      try {
+        const backend = await detectBackendMode(cfg);
+        if (backend.mode === 'unknown') {
+          console.error('[cashclaw-metal] supervise: backend state unknown (ps failed) — skipping iteration');
+        } else {
+          if (backend.mode === 'down') {
+            console.log(`[cashclaw-metal] supervise: backend :${cfg.backendPort} down — booting own llama`);
+            await bootBackend(cfg);
+          }
+          if (stopping) continue;
+          const mode = (await detectBackendMode(cfg)).mode;
+          const upstreamTokenFile = upstreamTokenFileFor(cfg, mode);
+          await startGateway(cfg, upstreamTokenFile, { quiet: true });
+          if (stopping) continue;
+          await startApp(cfg, { quiet: true });
+          if (stopping) continue;
+          await startTicker(cfg, { quiet: true });
+        }
+      } catch (err) {
+        console.error(`[cashclaw-metal] supervise iteration failed: ${err?.message || err}`);
       }
-      const mode = (await detectBackendMode(cfg)).mode;
-      const upstreamTokenFile = upstreamTokenFileFor(cfg, mode);
-      await startGateway(cfg, upstreamTokenFile, { quiet: true });
-      await startApp(cfg, { quiet: true });
-      await startTicker(cfg, { quiet: true });
-    } catch (err) {
-      console.error(`[cashclaw-metal] supervise iteration failed: ${err?.message || err}`);
+      for (let i = 0; i < 30 && !stopping; i++) await sleep(1000);
     }
-    for (let i = 0; i < 30 && !stopping; i++) await sleep(1000);
+  } finally {
+    try {
+      fs.unlinkSync(cfg.paths.supervisePid);
+    } catch {
+      // ignore
+    }
   }
   console.log('[cashclaw-metal] supervise loop exiting (signal received)');
 }
@@ -890,6 +1003,10 @@ function killPidFile(cfg, pidFile, label, commandRe) {
   for (const candidate of candidates) {
     if (commandRe) {
       const procs = listProcsByRegex(commandRe);
+      if (procs === null) {
+        console.warn(`[cashclaw-metal] ps failed — cannot verify ${label} pid ${candidate} identity; skipping kill (fail closed)`);
+        continue;
+      }
       if (!procs.some((p) => p.pid === candidate)) {
         console.log(`[cashclaw-metal] ${label} pid ${candidate} no longer matches ${label} command; skipping kill (PID reuse guard)`);
         continue;
@@ -927,20 +1044,55 @@ function listenersOnPort(port) {
 }
 
 async function cmdStop(cfg) {
-  // Order: launchd agent -> ticker -> app -> gateway -> backend (backend ONLY if we booted it).
+  // Order: launchd agent -> WAIT for supervise exit -> ticker -> app -> gateway -> backend
+  // (backend ONLY if we booted it).
   // Bootout first: KeepAlive would otherwise resurrect the supervise loop (and the
   // stack it ensures) while we are killing components.
   if (launchdJobLoaded()) {
     launchdBootout();
     console.log(`[cashclaw-metal] launchd agent ${LAUNCHD_LABEL} booted out`);
   }
+
+  // Finding 7: bootout only SIGNALS supervise; an in-flight iteration (e.g. a 60s
+  // startApp health wait) can still spawn children. Wait for the supervise process
+  // to actually exit before killing anything, so the sweeps below see the final
+  // process set.
+  const supervisePid = readPidFile(cfg.paths.supervisePid);
+  if (supervisePid && isPidAlive(supervisePid)) {
+    console.log(`[cashclaw-metal] waiting for supervise (pid ${supervisePid}) to exit before sweeping...`);
+    const deadline = Date.now() + 100_000;
+    while (isPidAlive(supervisePid) && Date.now() < deadline) await sleep(500);
+    if (isPidAlive(supervisePid)) {
+      console.warn(`[cashclaw-metal] supervise pid ${supervisePid} still alive after 100s — proceeding anyway`);
+    }
+  }
+
   killPidFile(cfg, cfg.paths.tickerPid, 'ticker', /local-cron-ticker\.mjs\b/);
   killPidFile(cfg, cfg.paths.appPid, 'app', /local-app-runner\.mjs\b/);
 
   // Orphan sweep: `wrangler dev` spawns workerd as a grandchild; if the runner died
-  // before forwarding SIGTERM, workerd keeps :8787. Kill any leftover listener.
+  // before forwarding SIGTERM, workerd keeps :8787.
+  // Finding 6: gate the sweep on IDENTITY — only kill listeners whose command line
+  // belongs to the app plane (local-app-runner / opennext preview / workerd). An
+  // unrelated dev server that happens to bind :8787 must survive.
   await sleep(500);
   for (const pid of listenersOnPort(cfg.appPort)) {
+    let command = '';
+    try {
+      command = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      continue; // pid gone or unresolvable — do not kill blind
+    }
+    if (!/local-app-runner|opennextjs-cloudflare|workerd/i.test(command)) {
+      console.log(
+        `[cashclaw-metal] leaving non-app-plane listener on :${cfg.appPort} alone (pid ${pid}: ${command.slice(0, 80)})`,
+      );
+      continue;
+    }
     try {
       process.kill(pid, 'SIGTERM');
       console.log(`[cashclaw-metal] reaped orphan app-plane listener on :${cfg.appPort} (pid ${pid})`);
@@ -950,7 +1102,8 @@ async function cmdStop(cfg) {
   }
 
   let gatewayStopped = killPidFile(cfg, cfg.paths.gatewayPid, 'gateway', /metal-gateway\.mjs\b/);
-  for (const p of findRunningGatewayPids(cfg.gatewayPort)) {
+  const gwProcs = findRunningGatewayPids(cfg.gatewayPort);
+  for (const p of gwProcs || []) {
     try {
       process.kill(p.pid, 'SIGTERM');
       gatewayStopped = true;
@@ -962,24 +1115,34 @@ async function cmdStop(cfg) {
   const owner = readOwnership(cfg);
   if (owner?.mode === 'booted' && isPidAlive(owner.pid)) {
     const procs = listProcsByRegex(new RegExp(String.raw`llama(\s|-)serve\b.*--port\s+${cfg.backendPort}\b`));
-    if (procs.some((p) => p.pid === owner.pid)) {
+    if (procs === null) {
+      // ps failed — cannot verify the pid's identity. Fail closed: leave the
+      // backend running and KEEP the ownership lockfile for a later stop retry.
+      console.warn(
+        `[cashclaw-metal] ps failed — cannot verify backend pid ${owner.pid} identity; leaving it running and keeping the ownership lockfile`,
+      );
+    } else {
+      if (procs.some((p) => p.pid === owner.pid)) {
+        try {
+          process.kill(owner.pid, 'SIGTERM');
+          console.log(`[cashclaw-metal] stopped booted backend (pid ${owner.pid})`);
+        } catch {
+          // ignore
+        }
+      }
+      clearOwnership(cfg);
       try {
-        process.kill(owner.pid, 'SIGTERM');
-        console.log(`[cashclaw-metal] stopped booted backend (pid ${owner.pid})`);
+        fs.unlinkSync(cfg.paths.llamaPid);
       } catch {
         // ignore
       }
-    }
-    clearOwnership(cfg);
-    try {
-      fs.unlinkSync(cfg.paths.llamaPid);
-    } catch {
-      // ignore
     }
   } else {
     const mode = await detectBackendMode(cfg);
     if (mode.mode === 'attached') {
       console.log(`[cashclaw-metal] backend :${cfg.backendPort} is ATTACHED (PolyKit pid ${mode.pid}) — left untouched`);
+    } else if (mode.mode === 'unknown') {
+      console.warn(`[cashclaw-metal] backend state unknown (ps failed) — nothing killed on :${cfg.backendPort}`);
     }
   }
   if (!gatewayStopped) console.log('[cashclaw-metal] gateway was not running');
@@ -1036,7 +1199,7 @@ async function d1Status(cfg) {
 async function collectStatus(cfg) {
   const backend = await detectBackendMode(cfg);
   const gatewayUp = await probeGatewayHealth(cfg);
-  const gwProcs = findRunningGatewayPids(cfg.gatewayPort);
+  const gwProcs = findRunningGatewayPids(cfg.gatewayPort) || [];
   let gwMetrics = null;
   if (gatewayUp) {
     try {
@@ -1046,8 +1209,8 @@ async function collectStatus(cfg) {
     }
   }
   const appUp = await probeAppHealth(cfg);
-  const appProcs = listProcsByRegex(/local-app-runner\.mjs\b/);
-  const tickerProcs = listProcsByRegex(/local-cron-ticker\.mjs\b/);
+  const appProcs = listProcsByRegex(/local-app-runner\.mjs\b/) || [];
+  const tickerProcs = listProcsByRegex(/local-cron-ticker\.mjs\b/) || [];
   let heartbeat = null;
   try {
     heartbeat = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'ticker-heartbeat.json'), 'utf8'));
@@ -1300,7 +1463,7 @@ function cmdSetup(cfg) {
   const launchd = installLaunchAgent(cfg);
   console.log('[cashclaw-metal] setup complete');
   console.log(`  data home : ${cfg.dataHome} (0700)`);
-  console.log(`  api key   : ${cfg.apiKeyFile} (0600, ${token.slice(0, 11)}...)`);
+  console.log(`  api key   : ${cfg.apiKeyFile} (0600, ${token.length} chars — value never printed)`);
   console.log(`  state     : ${cfg.stateDir}`);
   console.log(
     `  kit       : ${kit.skipped ? 'SKIPPED (see warning above)' : kit.ok ? 'installed' : 'FAILED'} -> ${path.join(cfg.dataHome, 'claude-config')}`,
@@ -1456,6 +1619,8 @@ Commands:
   doctor [--json]     Hardware, binaries, model, D1 state, ports, attach detection
   setup               Provision state dirs, Spotlight guards, API key, install kit, launchd agent
   start [--backend-only] [--restart]
+                      --backend-only: ensure :8090 backend is up (boot if down),
+                      skip gateway/app/ticker (gateway wake path)
   stop                Stop launchd agent + ticker/app/gateway; :8090 only if CashClaw booted it
   restart             stop + start
   status [--json]     Live gateway/backend/app/ticker/D1/launchd health

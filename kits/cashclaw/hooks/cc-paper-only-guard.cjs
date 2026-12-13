@@ -8,12 +8,14 @@
  *      (zero-R2 since Phase 0; `--remote` refused unless explicitly allowed).
  *
  * Exit 2 = block (stderr is fed back to the model). Exit 0 = allow.
- * Zero npm dependencies; never throws (fail-open on malformed input so a
- * hook bug can never brick a session — the doctrines are also encoded in
- * the agents, skills, and session brief).
+ * FAIL CLOSED: unreadable stdin, malformed JSON, a missing/non-string Bash
+ * command, or an unexpected exception all block (exit 2) — a guard bug must
+ * never silently disable the doctrines. Zero npm dependencies.
  *
- * Escape hatch for --remote (user-controlled, never agent-set):
+ * Escape hatch for --remote is FOUNDER-ONLY and set OUTSIDE agent sessions:
  *   env CASHCLAW_ALLOW_REMOTE=1  OR  file ~/.local/share/cashclaw-metal/allow-remote.flag
+ * Any Bash command that references the flag file or the env var is itself
+ * blocked, so the escape hatch cannot be self-served from inside a session.
  */
 
 'use strict';
@@ -33,10 +35,12 @@ function remoteAllowed() {
   }
 }
 
-// Each rule: { re, why }. Tested against the raw Bash command string.
+// Each rule: { re, why, remoteOk? }. Tested against the NORMALIZED command
+// (backslash line-continuations and raw newlines collapsed to spaces) so a
+// rule cannot be bypassed by splitting a command across lines.
 const RULES = [
   {
-    re: /\bwrangler\b[^\n]*\br2\b/i,
+    re: /\bwrangler\b.*\br2\b/i,
     why: 'R2 is removed from this project (zero-R2 doctrine, issue #88 Phase 0). Never use `wrangler r2`.',
   },
   {
@@ -45,17 +49,31 @@ const RULES = [
     why: '`npm run db:apply:remote` applies migrations to the REMOTE production D1. Local doctrine: use `cashclaw-metal d1 migrate` (local Miniflare).',
   },
   {
-    re: /\bwrangler\b[^\n]*--remote\b/i,
+    re: /\bwrangler\b.*--remote\b/i,
     remoteOk: true,
-    why: '`--remote` targets production Cloudflare resources and is refused by the CashClaw Metal Kit (local-first doctrine). Use local Miniflare D1 / `cashclaw-metal d1 migrate`. If the founder explicitly authorized remote access, set CASHCLAW_ALLOW_REMOTE=1 or create ~/.local/share/cashclaw-metal/allow-remote.flag.',
+    why: '`--remote` targets production Cloudflare resources and is refused by the CashClaw Metal Kit (local-first doctrine). Use local Miniflare D1 / `cashclaw-metal d1 migrate`. Remote access requires the founder to enable it outside this session.',
   },
   {
-    re: /(^|[\s;|&])(LIVE_TRADING|REAL_TRADING|REAL_ORDER|LIVE_ORDER)\w*\s*=/i,
+    // Founder-only escape hatch: never self-serviceable from inside a session.
+    re: /allow-remote\.flag|CASHCLAW_ALLOW_REMOTE/,
+    why: 'The remote-access escape hatch (allow-remote.flag / CASHCLAW_ALLOW_REMOTE) is founder-only and must be enabled OUTSIDE agent sessions. Do not create the flag or set the env var yourself — ask the founder.',
+  },
+  {
+    re: /(^|[\s;|&"'])(LIVE_TRADING|REAL_TRADING|REAL_ORDER|LIVE_ORDER)\w*\s*=/i,
     why: 'ADR-001: PAPER/BACKTEST ONLY. Live-trading env vars are banned in this repo. Never place real orders.',
   },
   {
-    re: /(^|\s)--(live|live-trading|real-orders?)\b/i,
+    // No trailing \b so camelCase variants (--liveMode) are caught too.
+    re: /(^|\s)--(live|real-orders?)/i,
     why: 'ADR-001: PAPER/BACKTEST ONLY. Live-trading flags are banned in this repo. Never place real orders.',
+  },
+  {
+    re: /(^|\s)--(paper|backtest)\s*=\s*(false|0|no)\b/i,
+    why: 'ADR-001: PAPER/BACKTEST ONLY. Disabling paper/backtest mode via a flag is banned. Never place real orders.',
+  },
+  {
+    re: /(^|\s)--no-(paper|backtest)\b/i,
+    why: 'ADR-001: PAPER/BACKTEST ONLY. Disabling paper/backtest mode via a flag is banned. Never place real orders.',
   },
 ];
 
@@ -64,23 +82,45 @@ function main() {
   try {
     raw = fs.readFileSync(0, 'utf8');
   } catch {
-    process.exit(0);
+    process.stderr.write(
+      '[cashclaw paper-only-guard] BLOCKED: could not read hook payload from stdin (fail closed).\n',
+    );
+    process.exit(2);
   }
   let payload;
   try {
     payload = JSON.parse(raw);
   } catch {
-    process.exit(0);
+    process.stderr.write(
+      '[cashclaw paper-only-guard] BLOCKED: hook payload is not valid JSON (fail closed).\n',
+    );
+    process.exit(2);
   }
   const toolName = payload && payload.tool_name;
   if (toolName !== 'Bash') process.exit(0);
-  const command = (payload.tool_input && payload.tool_input.command) || '';
-  if (!command) process.exit(0);
+  const command = payload.tool_input ? payload.tool_input.command : undefined;
+  if (command === undefined || command === null) {
+    process.stderr.write(
+      '[cashclaw paper-only-guard] BLOCKED: Bash tool_input.command is missing (fail closed).\n',
+    );
+    process.exit(2);
+  }
+  if (typeof command !== 'string') {
+    process.stderr.write(
+      '[cashclaw paper-only-guard] BLOCKED: Bash tool_input.command is not a string (fail closed).\n',
+    );
+    process.exit(2);
+  }
+  if (!command.trim()) process.exit(0);
+
+  // Normalize: collapse backslash line-continuations and raw newlines to spaces
+  // so multi-line commands cannot dodge single-line rules.
+  const normalized = command.replace(/\\\r?\n/g, ' ').replace(/[\r\n]+/g, ' ');
 
   const allowRemote = remoteAllowed();
   const violations = RULES.filter((rule) => {
     if (rule.remoteOk && allowRemote) return false;
-    return rule.re.test(command);
+    return rule.re.test(normalized);
   });
 
   if (violations.length === 0) process.exit(0);
@@ -96,5 +136,6 @@ function main() {
 try {
   main();
 } catch {
-  process.exit(0);
+  process.stderr.write('[cashclaw paper-only-guard] BLOCKED: unexpected guard error (fail closed).\n');
+  process.exit(2);
 }

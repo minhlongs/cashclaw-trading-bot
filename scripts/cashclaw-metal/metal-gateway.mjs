@@ -293,6 +293,28 @@ export function createMetalGatewayServer(opts = {}) {
       return;
     }
 
+    // DUAL-KEY: resolve the upstream token ONCE per request. When gateway auth is
+    // configured, a missing upstream token is a misconfiguration — fail fast
+    // (before buffering the body) instead of forwarding client credentials or
+    // going unauthenticated to the backend.
+    const upstreamToken =
+      readExpectedToken(upstreamApiKeyFile, '') || readExpectedToken(apiKeyFile, explicitToken);
+    if (authRequired && !upstreamToken) {
+      gwMetrics.status503 += 1;
+      flushGwHudThrottled(true);
+      console.error('[metal-gateway] 503 no upstream token configured (api key file missing or empty)');
+      clientRes.writeHead(503, {
+        'Content-Type': 'application/json',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      clientRes.end(
+        JSON.stringify({
+          error: { type: 'server_error', message: 'Gateway has no upstream token configured (api key file missing or empty)' },
+        }),
+      );
+      return;
+    }
+
     // Buffer incoming request payload safely so transient backend restarts can be retried transparently
     const chunks = [];
     let totalBytes = 0;
@@ -342,9 +364,12 @@ export function createMetalGatewayServer(opts = {}) {
     if (bodyBuf.length > 0 || methodUpper === 'POST' || methodUpper === 'PUT' || methodUpper === 'PATCH') {
       forwardHeaders['content-length'] = String(bodyBuf.length);
     }
-    // DUAL-KEY: forward the upstream token (PolyKit's key when attaching), never the client token.
-    const upstreamToken =
-      readExpectedToken(upstreamApiKeyFile, '') || readExpectedToken(apiKeyFile, explicitToken);
+    // DUAL-KEY: the client's auth headers must NEVER reach the backend — strip
+    // them unconditionally, then set the upstream token (PolyKit's key when
+    // attaching to a shared backend). upstreamToken was resolved (and required)
+    // above, before body buffering.
+    delete forwardHeaders['authorization'];
+    delete forwardHeaders['x-api-key'];
     if (upstreamToken) {
       forwardHeaders['authorization'] = `Bearer ${upstreamToken}`;
       forwardHeaders['x-api-key'] = upstreamToken;
