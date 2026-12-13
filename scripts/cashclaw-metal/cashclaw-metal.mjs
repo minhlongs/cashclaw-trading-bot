@@ -1,0 +1,1195 @@
+#!/usr/bin/env node
+/**
+ * cashclaw-metal.mjs — CashClaw Metal Kit CLI (issue #88).
+ *
+ * Local-first runtime for the CashClaw trading bot on Apple Silicon (M1 Max target),
+ * ported from PolyKit runtime DNA (`~/algo-trader/scripts/polykit-metal/`).
+ * Zero npm runtime dependencies. Zero hardcoded machine paths (env-overridable).
+ *
+ * Two-layer posture:
+ *   - LLM plane: ATTACH to a running PolyKit `llama serve :8090` when present (never spawn a
+ *     second ~23 GB resident model on a 64 GB Mac); standalone-boot :8090 only as fallback.
+ *     `stop` touches :8090 only when CashClaw booted it (PID ownership lockfile).
+ *   - App plane: `opennextjs-cloudflare preview` on :8787 with local Miniflare D1
+ *     (`.wrangler/state/v3/d1/`), plus a 24/7 local cron ticker driving `scheduled()`
+ *     in-process (the built opennext worker exports fetch only — no `scheduled` handler).
+ *
+ * Commands:
+ *   cashclaw-metal doctor [--json]        Hardware, binaries, model, D1 state, ports, attach detection
+ *   cashclaw-metal setup                  Provision state dirs, Spotlight guards, API key
+ *   cashclaw-metal start [--backend-only] Boot gateway (:8093) + app (:8787) + ticker; attach-or-boot :8090
+ *   cashclaw-metal stop                   Stop ticker/app/gateway; :8090 only if CashClaw booted it
+ *   cashclaw-metal restart                stop + start
+ *   cashclaw-metal status [--json]        Live gateway/backend/app/ticker/D1 health
+ *   cashclaw-metal hud                    Write state/hud-status.txt for the statusline
+ *   cashclaw-metal d1 migrate|preflight|status
+ *   cashclaw-metal gate                   npm run quality:gate
+ *   cashclaw-metal bench                  (Phase 3) TTFT/decode benchmark stub
+ *   cashclaw-metal ui                     Open the local app on :8787
+ *
+ * Env overrides: CASHCLAW_DATA_HOME, CASHCLAW_STATE_DIR, CASHCLAW_REPO_ROOT, CASHCLAW_BIN_DIR,
+ *   CASHCLAW_PORT (llama, default 8090), CASHCLAW_GATEWAY_PORT (default 8093),
+ *   CASHCLAW_APP_PORT (default 8787), CASHCLAW_MODEL_PATH, CASHCLAW_MODEL_DIR,
+ *   CASHCLAW_JINJA_PATH, CASHCLAW_LLAMA_BIN, CASHCLAW_THERMAL_PROFILE, CASHCLAW_MODEL_QUANT,
+ *   CASHCLAW_REMOTE_URL, CASHCLAW_D1_SQLITE.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { detectAppleHardware, computeMetalServerPlan } from './hardware-profile.mjs';
+
+// ---------------------------------------------------------------------------
+// Loopback proxy hygiene — set BEFORE any fetch/spawn (PolyKit pattern).
+// ---------------------------------------------------------------------------
+const LOOPBACK_NO_PROXY = '127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8,*.local';
+function buildNoProxyValue(existing) {
+  const parts = String(existing || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const p of LOOPBACK_NO_PROXY.split(',')) {
+    if (!parts.includes(p)) parts.push(p);
+  }
+  return parts.join(',');
+}
+process.env.NO_PROXY = buildNoProxyValue(process.env.NO_PROXY);
+process.env.no_proxy = process.env.NO_PROXY;
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const HOME = os.homedir();
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+function gitRoot(startDir) {
+  try {
+    return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: startDir,
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function resolveConfig() {
+  const repoRoot =
+    process.env.CASHCLAW_REPO_ROOT ||
+    gitRoot(SCRIPT_DIR) ||
+    path.resolve(SCRIPT_DIR, '..', '..');
+  const dataHome = process.env.CASHCLAW_DATA_HOME || path.join(HOME, '.local', 'share', 'cashclaw-metal');
+  const stateDir = process.env.CASHCLAW_STATE_DIR || path.join(dataHome, 'state');
+  const binDir = process.env.CASHCLAW_BIN_DIR || path.join(HOME, '.local', 'bin');
+  const polykitDataHome = path.join(HOME, '.local', 'share', 'polykit-metal');
+  return {
+    repoRoot,
+    dataHome,
+    stateDir,
+    binDir,
+    backendPort: Number(process.env.CASHCLAW_PORT) || 8090,
+    gatewayPort: Number(process.env.CASHCLAW_GATEWAY_PORT) || 8093,
+    appPort: Number(process.env.CASHCLAW_APP_PORT) || 8787,
+    apiKeyFile: path.join(dataHome, 'api-key.secret'),
+    // PolyKit runs llama with --api-key-file pointing at its own secret; when attached we
+    // must forward THAT token upstream while still verifying clients against our own.
+    polykitApiKeyFile: path.join(polykitDataHome, 'api-key.secret'),
+    polykitTemplate: path.join(HOME, 'algo-trader', 'scripts', 'polykit-metal', 'templates', 'qwen4_claude_code.jinja'),
+    modelDir: process.env.CASHCLAW_MODEL_DIR || path.join(polykitDataHome, 'models'),
+    legacyModelDir: path.join(HOME, '.local', 'share', 'qwen4', 'models'),
+    jinjaCandidates: [
+      process.env.CASHCLAW_JINJA_PATH || '',
+      path.join(SCRIPT_DIR, 'templates', 'qwen4_claude_code.jinja'),
+      path.join(HOME, 'algo-trader', 'scripts', 'polykit-metal', 'templates', 'qwen4_claude_code.jinja'),
+    ].filter(Boolean),
+    d1StateDir: process.env.CASHCLAW_D1_SQLITE
+      ? path.dirname(process.env.CASHCLAW_D1_SQLITE)
+      : path.join(repoRoot, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject'),
+    paths: {
+      gatewayPid: path.join(stateDir, 'gateway.pid'),
+      appPid: path.join(stateDir, 'app.pid'),
+      tickerPid: path.join(stateDir, 'ticker.pid'),
+      llamaPid: path.join(stateDir, 'llama.pid'),
+      ownership: path.join(stateDir, 'llama-ownership.json'),
+      startLock: path.join(stateDir, 'start-lock.json'),
+      pauseFile: path.join(stateDir, 'pause.flag'),
+      gatewayLog: path.join(stateDir, 'gateway.log'),
+      backendLog: path.join(stateDir, 'backend.log'),
+      appLog: path.join(stateDir, 'app.log'),
+      tickerLog: path.join(stateDir, 'ticker.log'),
+      hud: path.join(stateDir, 'hud-status.txt'),
+      gatewayScript: path.join(SCRIPT_DIR, 'metal-gateway.mjs'),
+      appRunner: path.join(SCRIPT_DIR, 'local-app-runner.mjs'),
+      tickerScript: path.join(SCRIPT_DIR, 'local-cron-ticker.mjs'),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Secure fs helpers (PolyKit DNA)
+// ---------------------------------------------------------------------------
+function assertNotSymlink(target, label) {
+  try {
+    const st = fs.lstatSync(target);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing ${label} "${target}": path is a symlink.`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.message?.startsWith('Refusing')) throw err;
+  }
+}
+
+function ensureSecureDir(dir) {
+  assertNotSymlink(dir, 'directory');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Best effort on exotic filesystems.
+  }
+}
+
+function writeSecureFile(file, content, { mode = 0o600 } = {}) {
+  assertNotSymlink(file, 'file');
+  ensureSecureDir(path.dirname(file));
+  const tmp = `${file}.tmp-${process.pid}`;
+  const fd = fs.openSync(tmp, 'w', mode);
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fchmodSync(fd, mode);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, file);
+}
+
+function touchNeverIndex(dir, create = true) {
+  try {
+    if (create && !fs.existsSync(dir)) return;
+    const marker = path.join(dir, '.metadata_never_index');
+    if (!fs.existsSync(marker)) fs.writeFileSync(marker, '', { mode: 0o644 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
+function ensureGitExcludeNeverIndex(repoRoot) {
+  try {
+    const excludeDir = path.join(repoRoot, '.git', 'info');
+    const excludeFile = path.join(excludeDir, 'exclude');
+    fs.mkdirSync(excludeDir, { recursive: true });
+    const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+    if (!existing.split('\n').includes('.metadata_never_index')) {
+      fs.appendFileSync(excludeFile, `${existing && !existing.endsWith('\n') ? '\n' : ''}.metadata_never_index\n`);
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+function ensureApiKey(cfg) {
+  if (fs.existsSync(cfg.apiKeyFile)) {
+    const existing = fs.readFileSync(cfg.apiKeyFile, 'utf8').trim();
+    if (existing.length >= 24) return existing;
+  }
+  const token = `cc-metal-${crypto.randomBytes(24).toString('hex')}`;
+  writeSecureFile(cfg.apiKeyFile, `${token}\n`);
+  return token;
+}
+
+function readExpectedToken(file, fallback = '') {
+  try {
+    const token = fs.readFileSync(file, 'utf8').trim();
+    return token.length >= 24 ? token : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Binary / model resolution (PolyKit DNA)
+// ---------------------------------------------------------------------------
+function whichSync(binName, extraDirs = []) {
+  const candidates = [];
+  for (const dir of extraDirs) candidates.push(path.join(dir, binName));
+  try {
+    const out = execFileSync('/usr/bin/which', [binName], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (out) candidates.push(out);
+  } catch {
+    // fall through to manual PATH scan
+    for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+      candidates.push(path.join(dir, binName));
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      const st = fs.statSync(candidate);
+      if (st.isFile() && (st.mode & 0o111) !== 0) return candidate;
+    } catch {
+      // keep scanning
+    }
+  }
+  return null;
+}
+
+function resolveLlamaBin(cfg) {
+  const fromEnv = process.env.CASHCLAW_LLAMA_BIN || '';
+  if (fromEnv) {
+    const st = fs.existsSync(fromEnv) ? fs.statSync(fromEnv) : null;
+    if (st?.isFile()) return fromEnv;
+  }
+  return whichSync('llama-server', [cfg.binDir, path.join(HOME, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'])
+    || whichSync('llama', [cfg.binDir, '/opt/homebrew/bin', '/usr/local/bin']);
+}
+
+function findGgufPart1(dir, preferredQuant = '') {
+  if (!dir || !fs.existsSync(dir)) return null;
+  const visited = new Set();
+  const quant = String(preferredQuant || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const preferredRe = quant ? new RegExp(`${quant}.*00001-of-\\d+\\.gguf$|${quant}\\.gguf$`, 'i') : null;
+  let fallback = null;
+  const walk = (current, depth) => {
+    if (depth > 4) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        let real;
+        try {
+          real = fs.realpathSync(full);
+        } catch {
+          continue;
+        }
+        if (visited.has(real)) continue;
+        visited.add(real);
+        const st = fs.statSync(real);
+        if (st.isDirectory()) walk(real, depth + 1);
+        else if (/\.gguf$/i.test(real)) {
+          if (preferredRe && preferredRe.test(entry.name)) return real;
+          if (!fallback) fallback = real;
+        }
+      } else if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (/\.gguf$/i.test(entry.name)) {
+        if (preferredRe && preferredRe.test(entry.name)) return full;
+        if (!fallback) fallback = full;
+      }
+      if (fallback && preferredRe && preferredRe.test(fallback)) return fallback;
+    }
+    return null;
+  };
+  return walk(dir, 0) || fallback;
+}
+
+function resolveModelPath(cfg) {
+  const explicit = process.env.CASHCLAW_MODEL_PATH || '';
+  if (explicit) {
+    if (!fs.existsSync(explicit)) throw new Error(`CASHCLAW_MODEL_PATH does not exist: ${explicit}`);
+    return explicit;
+  }
+  const quant = process.env.CASHCLAW_MODEL_QUANT || 'UD-IQ4_XS';
+  return (
+    findGgufPart1(cfg.modelDir, quant) ||
+    findGgufPart1(cfg.legacyModelDir, quant) ||
+    findGgufPart1(cfg.modelDir, '') ||
+    findGgufPart1(cfg.legacyModelDir, '') ||
+    null
+  );
+}
+
+function resolveJinjaPath(cfg) {
+  for (const candidate of cfg.jinjaCandidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers (PolyKit DNA)
+// ---------------------------------------------------------------------------
+async function httpRequestJson(url, { token = '', timeoutMs = 5000, method = 'GET' } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = { accept: 'application/json' };
+    if (token) {
+      headers.authorization = `Bearer ${token}`;
+      headers['x-api-key'] = token;
+    }
+    const res = await fetch(url, { method, headers, signal: controller.signal });
+    let body = null;
+    try {
+      body = await res.json();
+    } catch {
+      body = null;
+    }
+    return { ok: res.ok, status: res.status, body };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function isBackendHealthy(cfg, token) {
+  try {
+    const res = await httpRequestJson(`http://127.0.0.1:${cfg.backendPort}/health`, {
+      token,
+      timeoutMs: 3000,
+    });
+    return res.ok && res.status === 200 && (res.body?.status === 'ok' || res.body === null);
+  } catch {
+    return false;
+  }
+}
+
+async function probeGatewayHealth(cfg) {
+  try {
+    const res = await httpRequestJson(`http://127.0.0.1:${cfg.gatewayPort}/gateway/health`, { timeoutMs: 3000 });
+    return res.ok && res.body?.gateway === 'up';
+  } catch {
+    return false;
+  }
+}
+
+async function probeAppHealth(cfg) {
+  try {
+    const res = await httpRequestJson(`http://127.0.0.1:${cfg.appPort}/api/health`, { timeoutMs: 3000 });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Process helpers (PolyKit DNA)
+// ---------------------------------------------------------------------------
+function listProcsByRegex(re) {
+  // Retry: under heavy load (load1 > 30 is common on this box during desk runs) a
+  // single 3s ps timeout would silently report "no processes" and flip status to DOWN.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const out = execFileSync('ps', ['-axo', 'pid=,rss=,pcpu=,command='], {
+        encoding: 'utf8',
+        timeout: 8000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const procs = [];
+      for (const line of out.split('\n')) {
+        const m = line.match(/^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(.*)$/);
+        if (!m) continue;
+        if (re.test(m[4])) {
+          procs.push({ pid: Number(m[1]), rssKb: Number(m[2]), cpu: Number(m[3]), command: m[4] });
+        }
+      }
+      return procs;
+    } catch {
+      if (attempt < 2) {
+        try {
+          execFileSync('sleep', ['0.5'], { timeout: 2000 });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return [];
+}
+
+function findRunningLlamaPids(port) {
+  const re = new RegExp(String.raw`llama(\s|-)serve\b.*--port\s+${port}\b`);
+  return listProcsByRegex(re);
+}
+
+function findRunningGatewayPids(port) {
+  const re = new RegExp(`metal-gateway\\.mjs\\b.*--port\\s+${port}\\b`);
+  return listProcsByRegex(re);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+function readPidFile(file) {
+  try {
+    const pid = Number(fs.readFileSync(file, 'utf8').trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function readOwnership(cfg) {
+  try {
+    const data = JSON.parse(fs.readFileSync(cfg.paths.ownership, 'utf8'));
+    if (data && typeof data.pid === 'number') return data;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeOwnership(cfg, ownership) {
+  writeSecureFile(cfg.paths.ownership, `${JSON.stringify({ ...ownership, startedAtMs: Date.now() }, null, 2)}\n`);
+}
+
+function clearOwnership(cfg) {
+  try {
+    fs.unlinkSync(cfg.paths.ownership);
+  } catch {
+    // ignore
+  }
+}
+
+function tailFile(file, lines = 30) {
+  try {
+    const content = fs.readFileSync(file, 'utf8');
+    const all = content.split('\n');
+    return all.slice(-lines).join('\n');
+  } catch {
+    return '(no log)';
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function spawnDetached(bin, args, { logFile, env = {}, cwd } = {}) {
+  ensureSecureDir(path.dirname(logFile));
+  // Append mode: truncating on every spawn destroys the previous run's failure evidence.
+  const fd = fs.openSync(logFile, 'a', 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+  } catch {
+    // best effort
+  }
+  const child = spawn(bin, args, {
+    detached: true,
+    stdio: ['ignore', fd, fd],
+    cwd: cwd || process.cwd(),
+    env: { ...process.env, ...env, NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy },
+  });
+  fs.closeSync(fd);
+  child.unref();
+  return child;
+}
+// ---------------------------------------------------------------------------
+// Backend mode detection (attach PolyKit vs boot own vs down)
+// ---------------------------------------------------------------------------
+async function detectBackendMode(cfg) {
+  const owner = readOwnership(cfg);
+  const procs = findRunningLlamaPids(cfg.backendPort);
+  const ownKey = readExpectedToken(cfg.apiKeyFile, '');
+  const polykitKey = readExpectedToken(cfg.polykitApiKeyFile, '');
+  const token = polykitKey || ownKey;
+  const healthy = procs.length > 0 ? await isBackendHealthy(cfg, token) : false;
+
+  if (owner?.mode === 'booted' && procs.some((p) => p.pid === owner.pid)) {
+    return { mode: 'booted', pid: owner.pid, healthy, rssGb: (procs.find((p) => p.pid === owner.pid)?.rssKb || 0) / 1048576 };
+  }
+  if (procs.length > 0) {
+    return { mode: 'attached', pid: procs[0].pid, healthy, rssGb: procs[0].rssKb / 1048576 };
+  }
+  return { mode: 'down', pid: null, healthy: false, rssGb: 0 };
+}
+
+function upstreamTokenFileFor(cfg, mode) {
+  // When attached to PolyKit, PolyKit's llama was booted with ITS OWN --api-key-file;
+  // the gateway must forward that token upstream. When we booted :8090 ourselves,
+  // our own key file is the upstream truth.
+  if (mode === 'attached' && fs.existsSync(cfg.polykitApiKeyFile)) return cfg.polykitApiKeyFile;
+  return cfg.apiKeyFile;
+}
+
+async function bootBackend(cfg) {
+  const llamaBin = resolveLlamaBin(cfg);
+  if (!llamaBin) {
+    throw new Error('llama-server/llama binary not found. Install llama.cpp or set CASHCLAW_LLAMA_BIN.');
+  }
+  const modelPath = resolveModelPath(cfg);
+  if (!modelPath) {
+    throw new Error(
+      `No Qwen4 GGUF found in ${cfg.modelDir} or ${cfg.legacyModelDir}. Set CASHCLAW_MODEL_PATH or run PolyKit setup.`,
+    );
+  }
+  const jinjaPath = resolveJinjaPath(cfg);
+  if (!jinjaPath) {
+    throw new Error('qwen4_claude_code.jinja template not found (checked CASHCLAW_JINJA_PATH, scripts/cashclaw-metal/templates, PolyKit templates).');
+  }
+  const hw = detectAppleHardware(cfg.repoRoot);
+  const plan = computeMetalServerPlan(hw, {
+    host: '127.0.0.1',
+    port: cfg.backendPort,
+    modelPath,
+    apiKeyFile: cfg.apiKeyFile,
+    jinjaPath,
+  });
+  if (!plan.supportedLocal35B) {
+    throw new Error(`Cannot boot local backend: ${plan.reason}`);
+  }
+
+  const existing = findRunningLlamaPids(cfg.backendPort);
+  if (existing.length > 0) {
+    throw new Error(`Port ${cfg.backendPort} already serving llama (pid ${existing[0].pid}); refusing to double-boot.`);
+  }
+
+  console.log(`[cashclaw-metal] booting llama-server :${cfg.backendPort} (tier=${plan.tier}, model=${path.basename(modelPath)})`);
+  const child = spawnDetached(llamaBin, plan.args, { logFile: cfg.paths.backendLog });
+  writeSecureFile(cfg.paths.llamaPid, `${child.pid}\n`);
+  writeOwnership(cfg, { mode: 'booted', pid: child.pid });
+
+  const token = readExpectedToken(cfg.apiKeyFile, '');
+  for (let i = 0; i < 90; i++) {
+    await sleep(1000);
+    if (!isPidAlive(child.pid)) {
+      clearOwnership(cfg);
+      throw new Error(`llama-server exited during boot.\n--- backend.log tail ---\n${tailFile(cfg.paths.backendLog, 30)}`);
+    }
+    if (await isBackendHealthy(cfg, token)) {
+      console.log(`[cashclaw-metal] backend healthy on :${cfg.backendPort} (pid ${child.pid})`);
+      return child.pid;
+    }
+  }
+  clearOwnership(cfg);
+  throw new Error(
+    `llama-server did not become healthy within 90s.\n--- backend.log tail ---\n${tailFile(cfg.paths.backendLog, 30)}`,
+  );
+}
+
+async function startGateway(cfg, upstreamTokenFile) {
+  const running = findRunningGatewayPids(cfg.gatewayPort);
+  if (running.length > 0 && (await probeGatewayHealth(cfg))) {
+    console.log(`[cashclaw-metal] gateway already running on :${cfg.gatewayPort} (pid ${running[0].pid})`);
+    return running[0].pid;
+  }
+  if (running.length > 0) {
+    console.log(`[cashclaw-metal] stale gateway pid ${running[0].pid} on :${cfg.gatewayPort}; killing before restart`);
+    try {
+      process.kill(running[0].pid, 'SIGTERM');
+    } catch {
+      // ignore
+    }
+    await sleep(500);
+  }
+  const args = [
+    cfg.paths.gatewayScript,
+    '--host', '127.0.0.1',
+    '--port', String(cfg.gatewayPort),
+    '--backend-port', String(cfg.backendPort),
+    '--api-key-file', cfg.apiKeyFile,
+    '--upstream-api-key-file', upstreamTokenFile,
+    '--pause-file', cfg.paths.pauseFile,
+    '--start-lock-file', cfg.paths.startLock,
+    '--state-dir', cfg.stateDir,
+    '--cashclaw-script', fileURLToPath(import.meta.url),
+  ];
+  const child = spawnDetached(process.execPath, ['--no-warnings', ...args], { logFile: cfg.paths.gatewayLog });
+  writeSecureFile(cfg.paths.gatewayPid, `${child.pid}\n`);
+  for (let i = 0; i < 25; i++) {
+    await sleep(120);
+    if (await probeGatewayHealth(cfg)) {
+      console.log(`[cashclaw-metal] gateway healthy on :${cfg.gatewayPort} (pid ${child.pid})`);
+      return child.pid;
+    }
+  }
+  throw new Error(
+    `gateway did not become healthy within 3s.\n--- gateway.log tail ---\n${tailFile(cfg.paths.gatewayLog, 20)}`,
+  );
+}
+
+async function startApp(cfg) {
+  const workerJs = path.join(cfg.repoRoot, '.open-next', 'worker.js');
+  if (!fs.existsSync(workerJs)) {
+    throw new Error(`.open-next/worker.js missing — run \`npm run build:worker\` in ${cfg.repoRoot} first.`);
+  }
+  const running = listProcsByRegex(new RegExp(`local-app-runner\\.mjs\\b.*--port\\s+${cfg.appPort}\\b`));
+  if (running.length > 0 && (await probeAppHealth(cfg))) {
+    console.log(`[cashclaw-metal] app already running on :${cfg.appPort} (pid ${running[0].pid})`);
+    return running[0].pid;
+  }
+  const args = [
+    cfg.paths.appRunner,
+    '--port', String(cfg.appPort),
+    '--repo-root', cfg.repoRoot,
+    '--state-dir', cfg.stateDir,
+  ];
+  const child = spawnDetached(process.execPath, ['--no-warnings', ...args], { logFile: cfg.paths.appLog, cwd: cfg.repoRoot });
+  writeSecureFile(cfg.paths.appPid, `${child.pid}\n`);
+  for (let i = 0; i < 60; i++) {
+    await sleep(1000);
+    if (!isPidAlive(child.pid)) {
+      throw new Error(`app runner exited during boot.\n--- app.log tail ---\n${tailFile(cfg.paths.appLog, 30)}`);
+    }
+    if (await probeAppHealth(cfg)) {
+      console.log(`[cashclaw-metal] app healthy on :${cfg.appPort} (pid ${child.pid})`);
+      return child.pid;
+    }
+  }
+  throw new Error(
+    `app did not become healthy within 60s.\n--- app.log tail ---\n${tailFile(cfg.paths.appLog, 30)}`,
+  );
+}
+
+async function startTicker(cfg) {
+  const running = listProcsByRegex(/local-cron-ticker\.mjs\b/);
+  if (running.length > 0) {
+    // Guard against stale heartbeat false-positives: a live ticker refreshes
+    // ticker-heartbeat.json every tick (<= interval + tick timeout). If the heartbeat
+    // is missing or older than 2x interval, the match is not a functioning ticker.
+    let hb = null;
+    try {
+      hb = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'ticker-heartbeat.json'), 'utf8'));
+    } catch {
+      hb = null;
+    }
+    const fresh = hb && Date.now() - Number(hb.lastTickMs || hb.startedAtMs || 0) < 700_000;
+    if (fresh) {
+      console.log(`[cashclaw-metal] ticker already running (pid ${running[0].pid})`);
+      return running[0].pid;
+    }
+    console.log(`[cashclaw-metal] ticker match pid ${running[0].pid} has stale heartbeat — restarting`);
+    for (const p of running) {
+      try {
+        process.kill(p.pid, 'SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    await sleep(500);
+  }
+  const args = [
+    cfg.paths.tickerScript,
+    '--repo-root', cfg.repoRoot,
+    '--interval-sec', '300',
+    '--state-dir', cfg.stateDir,
+  ];
+  const child = spawnDetached(process.execPath, ['--no-warnings', ...args], {
+    logFile: cfg.paths.tickerLog,
+    cwd: cfg.repoRoot,
+    env: { CASHCLAW_REPO_ROOT: cfg.repoRoot },
+  });
+  writeSecureFile(cfg.paths.tickerPid, `${child.pid}\n`);
+  console.log(`[cashclaw-metal] cron ticker started (pid ${child.pid}, every 300s)`);
+  return child.pid;
+}
+
+async function cmdStart(cfg, opts = {}) {
+  ensureSecureDir(cfg.dataHome);
+  ensureSecureDir(cfg.stateDir);
+  touchNeverIndex(cfg.dataHome, false);
+  ensureApiKey(cfg);
+
+  // Start lock — gateway refuses to wake the backend while a start is in flight.
+  writeSecureFile(cfg.paths.startLock, `${JSON.stringify({ pid: process.pid, ts: Date.now() })}\n`);
+  try {
+    const backend = await detectBackendMode(cfg);
+    let pid = backend.pid;
+    if (backend.mode === 'down') {
+      if (opts.backendOnly) {
+        throw new Error(`Backend :${cfg.backendPort} is down and --backend-only was passed; nothing to attach to.`);
+      }
+      pid = await bootBackend(cfg);
+    } else {
+      console.log(
+        `[cashclaw-metal] backend ${backend.mode} on :${cfg.backendPort} (pid ${backend.pid}, RSS ${backend.rssGb.toFixed(1)} GB, healthy=${backend.healthy}) — not spawning a second model`,
+      );
+    }
+    if (opts.backendOnly) {
+      console.log(`[cashclaw-metal] backend-only start complete (pid ${pid})`);
+      return;
+    }
+
+    const upstreamTokenFile = upstreamTokenFileFor(cfg, backend.mode === 'down' ? 'booted' : backend.mode);
+    await startGateway(cfg, upstreamTokenFile);
+    await startApp(cfg);
+    await startTicker(cfg);
+    console.log('[cashclaw-metal] stack up: gateway :%d -> backend :%d (%s) | app :%d | ticker 300s', cfg.gatewayPort, cfg.backendPort, backend.mode, cfg.appPort);
+  } finally {
+    try {
+      fs.unlinkSync(cfg.paths.startLock);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function killPidFile(cfg, pidFile, label, commandRe) {
+  const pid = readPidFile(pidFile);
+  const candidates = [];
+  if (pid && isPidAlive(pid)) candidates.push(pid);
+  if (candidates.length === 0) {
+    try {
+      fs.unlinkSync(pidFile);
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+  for (const candidate of candidates) {
+    if (commandRe) {
+      const procs = listProcsByRegex(commandRe);
+      if (!procs.some((p) => p.pid === candidate)) {
+        console.log(`[cashclaw-metal] ${label} pid ${candidate} no longer matches ${label} command; skipping kill (PID reuse guard)`);
+        continue;
+      }
+    }
+    try {
+      process.kill(candidate, 'SIGTERM');
+      console.log(`[cashclaw-metal] stopped ${label} (pid ${candidate})`);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    fs.unlinkSync(pidFile);
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+function listenersOnPort(port) {
+  try {
+    const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out
+      .split('\n')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function cmdStop(cfg) {
+  // Order: ticker -> app -> gateway -> backend (backend ONLY if we booted it).
+  killPidFile(cfg, cfg.paths.tickerPid, 'ticker', /local-cron-ticker\.mjs\b/);
+  killPidFile(cfg, cfg.paths.appPid, 'app', /local-app-runner\.mjs\b/);
+
+  // Orphan sweep: `wrangler dev` spawns workerd as a grandchild; if the runner died
+  // before forwarding SIGTERM, workerd keeps :8787. Kill any leftover listener.
+  await sleep(500);
+  for (const pid of listenersOnPort(cfg.appPort)) {
+    try {
+      process.kill(pid, 'SIGTERM');
+      console.log(`[cashclaw-metal] reaped orphan app-plane listener on :${cfg.appPort} (pid ${pid})`);
+    } catch {
+      // ignore
+    }
+  }
+
+  let gatewayStopped = killPidFile(cfg, cfg.paths.gatewayPid, 'gateway', /metal-gateway\.mjs\b/);
+  for (const p of findRunningGatewayPids(cfg.gatewayPort)) {
+    try {
+      process.kill(p.pid, 'SIGTERM');
+      gatewayStopped = true;
+    } catch {
+      // ignore
+    }
+  }
+
+  const owner = readOwnership(cfg);
+  if (owner?.mode === 'booted' && isPidAlive(owner.pid)) {
+    const procs = listProcsByRegex(new RegExp(String.raw`llama(\s|-)serve\b.*--port\s+${cfg.backendPort}\b`));
+    if (procs.some((p) => p.pid === owner.pid)) {
+      try {
+        process.kill(owner.pid, 'SIGTERM');
+        console.log(`[cashclaw-metal] stopped booted backend (pid ${owner.pid})`);
+      } catch {
+        // ignore
+      }
+    }
+    clearOwnership(cfg);
+    try {
+      fs.unlinkSync(cfg.paths.llamaPid);
+    } catch {
+      // ignore
+    }
+  } else {
+    const mode = await detectBackendMode(cfg);
+    if (mode.mode === 'attached') {
+      console.log(`[cashclaw-metal] backend :${cfg.backendPort} is ATTACHED (PolyKit pid ${mode.pid}) — left untouched`);
+    }
+  }
+  if (!gatewayStopped) console.log('[cashclaw-metal] gateway was not running');
+  console.log('[cashclaw-metal] stop complete');
+}
+// ---------------------------------------------------------------------------
+// Local D1 status
+// ---------------------------------------------------------------------------
+function findD1Sqlite(cfg) {
+  if (process.env.CASHCLAW_D1_SQLITE) return process.env.CASHCLAW_D1_SQLITE;
+  try {
+    const files = fs
+      .readdirSync(cfg.d1StateDir)
+      .filter((f) => f.endsWith('.sqlite') && f !== 'metadata.sqlite');
+    if (!files.length) return null;
+    files.sort(
+      (a, b) =>
+        fs.statSync(path.join(cfg.d1StateDir, b)).mtimeMs - fs.statSync(path.join(cfg.d1StateDir, a)).mtimeMs,
+    );
+    return path.join(cfg.d1StateDir, files[0]);
+  } catch {
+    return null;
+  }
+}
+
+async function d1Status(cfg) {
+  const sqlite = findD1Sqlite(cfg);
+  if (!sqlite) {
+    return { sqlite: null, ok: false, error: 'no local D1 sqlite found — run `cashclaw-metal d1 migrate`' };
+  }
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(sqlite, { readOnly: true });
+    try {
+      const tables = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table'").get().n;
+      let leaseRows = -1;
+      try {
+        leaseRows = db.prepare('SELECT count(*) AS n FROM scheduler_bot_leases').get().n;
+      } catch {
+        leaseRows = -1;
+      }
+      return { sqlite, ok: true, tables, leaseRows, leasesTable: leaseRows >= 0 };
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    return { sqlite, ok: false, error: String(err?.message || err) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// status / hud
+// ---------------------------------------------------------------------------
+async function collectStatus(cfg) {
+  const backend = await detectBackendMode(cfg);
+  const gatewayUp = await probeGatewayHealth(cfg);
+  const gwProcs = findRunningGatewayPids(cfg.gatewayPort);
+  let gwMetrics = null;
+  if (gatewayUp) {
+    try {
+      gwMetrics = (await httpRequestJson(`http://127.0.0.1:${cfg.gatewayPort}/gateway/metrics`, { timeoutMs: 3000 })).body;
+    } catch {
+      gwMetrics = null;
+    }
+  }
+  const appUp = await probeAppHealth(cfg);
+  const appProcs = listProcsByRegex(/local-app-runner\.mjs\b/);
+  const tickerProcs = listProcsByRegex(/local-cron-ticker\.mjs\b/);
+  let heartbeat = null;
+  try {
+    heartbeat = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'ticker-heartbeat.json'), 'utf8'));
+  } catch {
+    heartbeat = null;
+  }
+  const d1 = await d1Status(cfg);
+  return {
+    ts: new Date().toISOString(),
+    backend,
+    gateway: { up: gatewayUp, pid: gwProcs[0]?.pid ?? null, metrics: gwMetrics },
+    app: { up: appUp, pid: appProcs[0]?.pid ?? null },
+    ticker: { alive: tickerProcs.length > 0, pid: tickerProcs[0]?.pid ?? null, heartbeat },
+    d1,
+  };
+}
+
+function fmtStatusLines(s) {
+  const lines = [];
+  const b = s.backend;
+  lines.push(
+    `  backend         ${b.mode.toUpperCase().padEnd(9)} pid ${b.pid ?? '-'}  RSS ${b.rssGb ? `${b.rssGb.toFixed(1)} GB` : '-'}  healthy=${b.healthy}`,
+  );
+  const g = s.gateway;
+  const m = g.metrics || {};
+  lines.push(
+    `  gateway         ${g.up ? 'UP' : 'DOWN'}        pid ${g.pid ?? '-'}  reqs ${m.requestsTotal ?? 0}  msgs ${m.messagesTotal ?? 0}  kvHit ${m.kvCacheHitPct != null ? `${m.kvCacheHitPct}%` : '-'}  429/503/504 ${m.status429 ?? 0}/${m.status503 ?? 0}/${m.status504 ?? 0}`,
+  );
+  lines.push(`  app               ${s.app.up ? 'UP' : 'DOWN'}        pid ${s.app.pid ?? '-'}`);
+  const t = s.ticker;
+  const hb = t.heartbeat || {};
+  const ageSec = hb.lastTickMs ? Math.round((Date.now() - hb.lastTickMs) / 1000) : null;
+  lines.push(
+    `  ticker          ${t.alive ? 'alive' : 'DOWN'}      pid ${t.pid ?? '-'}  last tick ${ageSec != null ? `${ageSec}s ago` : 'never'}  failures ${hb.consecutiveFailures ?? 0}  ticks ${hb.ticks ?? 0}`,
+  );
+  const d = s.d1;
+  lines.push(
+    `  d1 local        ${d.ok ? 'ok' : 'MISSING'}       tables ${d.tables ?? '-'}  leases ${d.leaseRows >= 0 ? `${d.leaseRows} rows` : d.ok ? 'NO TABLE — run d1 migrate' : d.error || 'n/a'}`,
+  );
+  return lines;
+}
+
+async function cmdStatus(cfg, opts = {}) {
+  const s = await collectStatus(cfg);
+  if (opts.json) {
+    console.log(JSON.stringify(s, null, 2));
+    return;
+  }
+  console.log(`[cashclaw-metal] status @ ${s.ts}`);
+  for (const line of fmtStatusLines(s)) console.log(line);
+}
+
+async function cmdHud(cfg) {
+  const s = await collectStatus(cfg);
+  const b = s.backend;
+  const g = s.gateway;
+  const t = s.ticker;
+  const hb = t.heartbeat || {};
+  const ageSec = hb.lastTickMs ? Math.round((Date.now() - hb.lastTickMs) / 1000) : null;
+  const text = [
+    `cashclaw ${g.up ? 'GW:up' : 'GW:dn'} ${b.mode === 'attached' ? 'LLM:attach' : b.mode === 'booted' ? 'LLM:own' : 'LLM:dn'} app:${s.app.up ? 'up' : 'dn'} tick:${t.alive ? (ageSec != null ? `${ageSec}s` : 'idle') : 'dn'} d1:${s.d1.ok ? 'ok' : 'no'}`,
+    '',
+    ...fmtStatusLines(s),
+    '',
+  ].join('\n');
+  writeSecureFile(cfg.paths.hud, text);
+  console.log(text.trimEnd());
+}
+
+// ---------------------------------------------------------------------------
+// d1 verb
+// ---------------------------------------------------------------------------
+function cmdD1(cfg, sub) {
+  if (sub === 'migrate') {
+    console.log('[cashclaw-metal] applying migrations to LOCAL Miniflare D1 (never --remote)...');
+    const res = spawnSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'cashclaw-db', '--local'], {
+      cwd: cfg.repoRoot,
+      stdio: 'inherit',
+    });
+    if (res.status !== 0) {
+      console.error('[cashclaw-metal] wrangler d1 migrations apply --local failed');
+      process.exitCode = res.status || 1;
+      return;
+    }
+    cmdD1(cfg, 'preflight');
+    return;
+  }
+  if (sub === 'preflight') {
+    const sqlite = findD1Sqlite(cfg);
+    if (!sqlite) {
+      console.error('[cashclaw-metal] no local D1 sqlite found — run `cashclaw-metal d1 migrate` first');
+      process.exitCode = 1;
+      return;
+    }
+    const res = spawnSync(
+      process.execPath,
+      [path.join(cfg.repoRoot, 'scripts', 'd1-schema-diff.mjs'), 'preflight', sqlite, 'migrations'],
+      { cwd: cfg.repoRoot, stdio: 'inherit' },
+    );
+    process.exitCode = res.status ?? 1;
+    return;
+  }
+  if (sub === 'status') {
+    d1Status(cfg).then((d) => {
+      console.log(JSON.stringify(d, null, 2));
+      if (!d.ok) process.exitCode = 1;
+    });
+    return;
+  }
+  console.error('Usage: cashclaw-metal d1 migrate|preflight|status');
+  process.exitCode = 1;
+}
+
+// ---------------------------------------------------------------------------
+// doctor / setup / gate / bench / ui
+// ---------------------------------------------------------------------------
+async function cmdDoctor(cfg, opts = {}) {
+  const checks = [];
+  const add = (name, ok, detail, level = 'fail') => checks.push({ name, ok, detail, level: ok ? 'ok' : level });
+
+  const hw = detectAppleHardware(cfg.repoRoot);
+  add('apple-silicon', hw.isAppleSilicon, `${hw.chipBrand} (${hw.platform}/${hw.arch})`);
+  add('ram', hw.totalRamGb >= 24, `${hw.totalRamGb} GB unified`, hw.totalRamGb < 48 ? 'warn' : 'fail');
+
+  const backend = await detectBackendMode(cfg);
+  const llamaBin = resolveLlamaBin(cfg);
+  const modelPath = (() => {
+    try {
+      return resolveModelPath(cfg);
+    } catch {
+      return null;
+    }
+  })();
+  const jinja = resolveJinjaPath(cfg);
+  if (backend.mode !== 'down') {
+    add('backend-attach', backend.healthy, `llama :${cfg.backendPort} ${backend.mode} pid ${backend.pid} healthy=${backend.healthy}`, 'warn');
+    add('llama-bin', Boolean(llamaBin), llamaBin || 'not found (ok while attached)', 'warn');
+    add('model', Boolean(modelPath), modelPath || 'not found (ok while attached)', 'warn');
+  } else {
+    add('llama-bin', Boolean(llamaBin), llamaBin || 'llama-server/llama not on PATH');
+    add('model', Boolean(modelPath), modelPath || `no GGUF under ${cfg.modelDir} / ${cfg.legacyModelDir}`);
+  }
+  add('jinja-template', Boolean(jinja), jinja || 'qwen4_claude_code.jinja not found', backend.mode === 'down' ? 'fail' : 'warn');
+
+  const plan = computeMetalServerPlan(hw, { host: '127.0.0.1', port: cfg.backendPort, modelPath: modelPath || '' });
+  add('disk', hw.freeDiskGb == null || plan.minDiskGb == null || hw.freeDiskGb >= plan.minDiskGb, `free ${hw.freeDiskGb ?? '?'} GB, need >= ${plan.minDiskGb ?? '?'} GB`, 'warn');
+  add('node-version', Number(process.versions.node.split('.')[0]) >= 22, `node ${process.versions.node} (node:sqlite needs >= 22)`);
+
+  const workerJs = path.join(cfg.repoRoot, '.open-next', 'worker.js');
+  add('worker-build', fs.existsSync(workerJs), workerJs);
+  add('wrangler', fs.existsSync(path.join(cfg.repoRoot, 'node_modules', '.bin', 'wrangler')), 'node_modules/.bin/wrangler', 'warn');
+
+  const d1 = await d1Status(cfg);
+  add('d1-local', d1.ok && d1.leasesTable, d1.ok ? `${d1.tables} tables, leases ${d1.leaseRows} rows` : d1.error || 'missing', d1.ok ? 'fail' : 'warn');
+
+  add('api-key', fs.existsSync(cfg.apiKeyFile), cfg.apiKeyFile, 'warn');
+  add('repo-root', Boolean(cfg.repoRoot) && fs.existsSync(path.join(cfg.repoRoot, 'wrangler.jsonc')), cfg.repoRoot);
+
+  const fails = checks.filter((c) => !c.ok && c.level === 'fail');
+  const warns = checks.filter((c) => !c.ok && c.level === 'warn');
+  if (opts.json) {
+    console.log(JSON.stringify({ hw, plan: { tier: plan.tier, recommendedQuant: plan.recommendedQuant }, checks, fails: fails.length, warns: warns.length }, null, 2));
+  } else {
+    console.log(`[cashclaw-metal] doctor — ${hw.chipBrand}, ${hw.totalRamGb} GB RAM, tier ${plan.tier}`);
+    for (const c of checks) {
+      const mark = c.ok ? '[ok]  ' : c.level === 'warn' ? '[warn]' : '[fail]';
+      console.log(`  ${mark} ${c.name}: ${c.detail}`);
+    }
+    console.log(`  => ${fails.length} fail, ${warns.length} warn`);
+  }
+  if (fails.length > 0) process.exitCode = 1;
+}
+
+function cmdSetup(cfg) {
+  ensureSecureDir(cfg.dataHome);
+  ensureSecureDir(cfg.stateDir);
+  ensureSecureDir(path.join(cfg.dataHome, 'claude-config'));
+  ensureSecureDir(path.join(cfg.dataHome, 'desk-workspace'));
+  touchNeverIndex(cfg.dataHome);
+  ensureGitExcludeNeverIndex(cfg.repoRoot);
+  const token = ensureApiKey(cfg);
+  console.log('[cashclaw-metal] setup complete');
+  console.log(`  data home : ${cfg.dataHome} (0700)`);
+  console.log(`  api key   : ${cfg.apiKeyFile} (0600, ${token.slice(0, 11)}...)`);
+  console.log(`  state     : ${cfg.stateDir}`);
+  console.log('  next      : cashclaw-metal doctor && cashclaw-metal d1 migrate && cashclaw-metal start');
+}
+
+function cmdGate(cfg) {
+  const res = spawnSync('npm', ['run', 'quality:gate'], { cwd: cfg.repoRoot, stdio: 'inherit' });
+  process.exitCode = res.status ?? 1;
+}
+
+function cmdBench() {
+  console.log('[cashclaw-metal] bench: Phase 3 (TTFT/decode benchmark) — not implemented yet. See docs/governance/cashclaw-metal-kit-plan.md');
+}
+
+async function cmdUi(cfg) {
+  const up = await probeAppHealth(cfg);
+  if (!up) {
+    console.error(`[cashclaw-metal] app on :${cfg.appPort} is not healthy — run \`cashclaw-metal start\` first`);
+    process.exitCode = 1;
+    return;
+  }
+  const url = `http://127.0.0.1:${cfg.appPort}`;
+  console.log(`[cashclaw-metal] opening ${url}`);
+  spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+function printUsage() {
+  console.log(`cashclaw-metal — CashClaw Metal Kit CLI (issue #88)
+
+Usage: cashclaw-metal <command> [options]
+
+Commands:
+  doctor [--json]     Hardware, binaries, model, D1 state, ports, attach detection
+  setup               Provision state dirs, Spotlight guards, API key
+  start [--backend-only] [--restart]
+  stop                Stop ticker/app/gateway; :8090 only if CashClaw booted it
+  restart             stop + start
+  status [--json]     Live gateway/backend/app/ticker/D1 health
+  hud                 Write state/hud-status.txt and print it
+  d1 migrate|preflight|status
+  gate                npm run quality:gate
+  bench               (Phase 3) TTFT/decode benchmark
+  ui                  Open the local app on :8787`);
+}
+
+async function main() {
+  const [, , cmd, ...rest] = process.argv;
+  const opts = {
+    json: rest.includes('--json'),
+    backendOnly: rest.includes('--backend-only'),
+    restart: rest.includes('--restart'),
+  };
+  const cfg = resolveConfig();
+
+  switch (cmd) {
+    case 'doctor':
+      await cmdDoctor(cfg, opts);
+      break;
+    case 'setup':
+      cmdSetup(cfg);
+      break;
+    case 'start':
+      if (opts.restart) await cmdStop(cfg);
+      await cmdStart(cfg, opts);
+      break;
+    case 'stop':
+      await cmdStop(cfg);
+      break;
+    case 'restart':
+      await cmdStop(cfg);
+      await cmdStart(cfg, opts);
+      break;
+    case 'status':
+      await cmdStatus(cfg, opts);
+      break;
+    case 'hud':
+      await cmdHud(cfg);
+      break;
+    case 'd1':
+      cmdD1(cfg, rest.find((a) => !a.startsWith('--')));
+      break;
+    case 'gate':
+      cmdGate(cfg);
+      break;
+    case 'bench':
+      cmdBench();
+      break;
+    case 'ui':
+      await cmdUi(cfg);
+      break;
+    case undefined:
+    case '-h':
+    case '--help':
+    case 'help':
+      printUsage();
+      break;
+    default:
+      console.error(`Unknown command: ${cmd}`);
+      printUsage();
+      process.exitCode = 1;
+  }
+}
+
+main().catch((err) => {
+  console.error(`[cashclaw-metal] ${err?.message || err}`);
+  process.exitCode = 1;
+});
