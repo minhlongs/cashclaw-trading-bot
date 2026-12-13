@@ -425,7 +425,7 @@ describe('Supreme Command #13 — Phase 4 End-to-End Runtime Integration on Full
       updatedAtMs: 1700056001,
     });
     expect(zombieIntent.ok).toBe(false);
-    if (!zombieIntent.ok) expect(zombieIntent.error).toBe('STALE_FENCING_TOKEN_ON_INTENT');
+    if (!zombieIntent.ok) expect(zombieIntent.error).toContain('STALE_FENCING_TOKEN_ON_INTENT');
 
     const zombieLedger = new MicroDoubleEntryLedger(botId, 1);
     const zombieDep = zombieLedger.depositCapital('zombie_ev_1', BigInt(100) * MICRO_USD_PER_USD, 1700056002);

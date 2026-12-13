@@ -9,7 +9,34 @@ import {
 } from './ledger-types';
 import { toSqlIntegers } from './d1-ledger-sql';
 
+// Cross-table fencing sentinel. The abort marker targets paper_order_intents.bot_id
+// (NOT NULL) so classifyBatchError maps a stale-token abort to
+// STALE_FENCING_TOKEN_ON_INTENT: the stale worker is fenced out of the bot's
+// ledger session regardless of which table holds the higher token. Commits that
+// carry position mutations use ASSERT_POSITION_PATH_FENCING_SQL to keep the
+// POSITION label for position-path fences.
 export const ASSERT_POSITION_FENCING_SQL = `
+  INSERT INTO paper_order_intents (
+    bot_id, client_order_id, symbol, side, order_type, quantity_base,
+    filled_qty_base, limit_price_micro_usd, reserved_margin_micro_usd,
+    reduce_only, lifecycle_state, fencing_token, created_at_ms, updated_at_ms
+  )
+  SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+   WHERE EXISTS (
+     SELECT 1 FROM scheduler_bot_leases l WHERE l.bot_id = ?1 AND l.fencing_token > ?2
+   ) OR EXISTS (
+     SELECT 1 FROM paper_ledger_positions p WHERE p.bot_id = ?1 AND p.fencing_token > ?2
+   ) OR EXISTS (
+     SELECT 1 FROM paper_ledger_accounts a WHERE a.bot_id = ?1 AND a.fencing_token > ?2
+   ) OR EXISTS (
+     SELECT 1 FROM paper_order_intents i WHERE i.bot_id = ?1 AND i.fencing_token > ?2
+   )
+`;
+
+// Position-path fencing sentinel for commits that carry position mutations:
+// aborts via paper_ledger_positions.bot_id so classifyBatchError labels it
+// STALE_FENCING_TOKEN_ON_POSITION.
+export const ASSERT_POSITION_PATH_FENCING_SQL = `
   INSERT INTO paper_ledger_positions (
     bot_id, symbol, signed_qty_base, open_notional_micro_usd,
     open_margin_micro_usd, fencing_token, updated_at_ms
@@ -81,7 +108,7 @@ export function buildPositionBatchStatements(
   positions: readonly LedgerPositionRecord[],
 ): Result<D1PreparedStatementLike[]> {
   const stmts: D1PreparedStatementLike[] = [
-    db.prepare(ASSERT_POSITION_FENCING_SQL).bind(botId, fencingToken),
+    db.prepare(ASSERT_POSITION_PATH_FENCING_SQL).bind(botId, fencingToken),
     db.prepare(DELETE_BOT_POSITIONS_GUARDED_SQL).bind(botId, fencingToken),
   ];
   for (const pos of positions) {
