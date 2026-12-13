@@ -54,14 +54,24 @@ const RULES = [
     why: '`--remote` targets production Cloudflare resources and is refused by the CashClaw Metal Kit (local-first doctrine). Use local Miniflare D1 / `cashclaw-metal d1 migrate`. Remote access requires the founder to enable it outside this session.',
   },
   {
+    // Account reconnaissance / auth mutation: this machine holds a founder
+    // wrangler OAuth session; agents must never inspect or change it.
+    re: /\bwrangler\s+(login|whoami|logout)\b/i,
+    why: 'Never run `wrangler login` / `wrangler whoami` / `wrangler logout`. The Cloudflare account session on this machine belongs to the founder; agents work local-first (Miniflare D1) and must not inspect or mutate the OAuth session.',
+  },
+  {
     // Founder-only escape hatch: never self-serviceable from inside a session.
     // Matched by PREFIX (not the full `allow-remote.flag` / `CASHCLAW_ALLOW_REMOTE`
-    // literals) so concatenation (`f=allow-remote; touch $f.flag`), brace
-    // expansion (`allow-{remote.flag}`) and glob forms are caught too.
-    // Residual limitation (documented, accepted): a command that merely EXECUTES
-    // a script file whose contents were written via the Write tool cannot be
-    // caught by command-string matching — the real boundary is that remote
-    // operations additionally require founder-held Cloudflare credentials.
+    // literals) so brace expansion (`allow-{remote.flag}`), globs and
+    // same-string concatenation (`f=allow-remote; touch $f.flag`) are caught.
+    // COVERAGE (honest): this regex is defense-in-depth, NOT the boundary —
+    // split-variable reconstruction (`f=allow; touch $f-remote.flag`) and
+    // script-file indirection still evade command-string matching. The
+    // structural backstop is cc-data-home-guard.cjs (blocks Write/Edit/
+    // MultiEdit under the data home, so the flag file cannot be created or
+    // the installed guards tampered with via tools) plus the fact that
+    // remote operations additionally require founder-held Cloudflare
+    // credentials.
     re: /allow-.?remote|CASHCLAW_ALLOW/i,
     why: 'The remote-access escape hatch (allow-remote.flag / CASHCLAW_ALLOW_REMOTE) is founder-only and must be enabled OUTSIDE agent sessions. Do not create the flag or set the env var yourself — ask the founder.',
   },

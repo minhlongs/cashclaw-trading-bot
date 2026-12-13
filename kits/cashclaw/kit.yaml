@@ -39,5 +39,7 @@ exports:
       path: "hooks/cc-session-brief.cjs"
     - name: "cc-quality-linter"
       path: "hooks/cc-quality-linter.cjs"
+    - name: "cc-data-home-guard"
+      path: "hooks/cc-data-home-guard.cjs"
     - name: "cc-metal-relay"
       path: "hooks/cc-metal-relay.cjs"

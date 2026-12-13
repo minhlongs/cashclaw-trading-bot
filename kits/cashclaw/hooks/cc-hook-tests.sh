@@ -12,11 +12,23 @@ set -u
 HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="$HOOKS_DIR/cc-paper-only-guard.cjs"
 RELAY="$HOOKS_DIR/cc-metal-relay.cjs"
+DATAHOME_GUARD="$HOOKS_DIR/cc-data-home-guard.cjs"
 PASS=0; FAIL=0
 
 run_hook() { # $1=hook $2=json-payload  -> echoes exit code
   printf '%s' "$2" | node "$1" 2>/dev/null
   echo $?
+}
+
+# Data-home guard runs against a throwaway data home (never the real one).
+FAKE_HOME=$(mktemp -d /tmp/cc-datahome-test.XXXXXX)
+trap 'rm -rf "$FAKE_HOME"' EXIT
+run_dhg() { # $1=json-payload -> echoes exit code
+  printf '%s' "$1" | CASHCLAW_DATA_HOME="$FAKE_HOME" CASHCLAW_STATE_DIR="$FAKE_HOME/state" node "$DATAHOME_GUARD" 2>/dev/null
+  echo $?
+}
+write_payload() { # $1=file_path
+  node -e 'const p=process.argv[1];process.stdout.write(JSON.stringify({tool_name:"Write",tool_input:{file_path:p,content:"x"}}))' "$1"
 }
 
 expect() { # $1=expected $2=label $3=actual
@@ -32,6 +44,9 @@ echo "== cc-paper-only-guard: block classes =="
 expect 2 "wrangler r2 put"            "$(run_hook $GUARD "$(payload 'wrangler r2 object put bucket/key --file x')")"
 expect 2 "db:apply:remote"            "$(run_hook $GUARD "$(payload 'npm run db:apply:remote')")"
 expect 2 "wrangler d1 --remote"       "$(run_hook $GUARD "$(payload 'wrangler d1 migrations apply cashclaw-db --remote')")"
+expect 2 "wrangler login"             "$(run_hook $GUARD "$(payload 'wrangler login')")"
+expect 2 "wrangler whoami"            "$(run_hook $GUARD "$(payload 'wrangler whoami')")"
+expect 2 "wrangler logout"            "$(run_hook $GUARD "$(payload 'wrangler logout')")"
 expect 2 "LIVE_TRADING env"           "$(run_hook $GUARD "$(payload 'LIVE_TRADING_ENABLED=1 node bot.js')")"
 expect 2 "--live flag"                "$(run_hook $GUARD "$(payload 'node bot.js --live')")"
 expect 2 "--real-orders flag"         "$(run_hook $GUARD "$(payload 'node bot.js --real-orders')")"
@@ -89,6 +104,13 @@ else
   echo "  skip no live llama on :8090 to test pid kill"
 fi
 
+# NOTE: split-variable reconstruction (`f=allow; touch $f-remote.flag`) still
+# evades the guard regex BY DESIGN — command-string matching is
+# defense-in-depth, not the boundary. The structural backstop is the
+# data-home guard below (the flag file cannot be created via Write/Edit, and
+# the runtime only touches the data home through the CLI). No negative test
+# pins the evasion as expected behavior.
+
 echo "== cc-metal-relay: fail closed + allow =="
 expect 2 "malformed JSON"             "$(run_hook $RELAY '{"tool_name":')"
 expect 2 "missing command"            "$(run_hook $RELAY '{"tool_name":"Bash","tool_input":{}}')"
@@ -96,6 +118,22 @@ expect 0 "cashclaw-metal start"       "$(run_hook $RELAY "$(payload 'cashclaw-me
 expect 0 "npm test"                   "$(run_hook $RELAY "$(payload 'npm test')")"
 expect 0 "kill non-llama pid"         "$(run_hook $RELAY "$(payload 'kill -9 999999')")"
 expect 0 "non-Bash tool"              "$(run_hook $RELAY '{"tool_name":"Read","tool_input":{"file_path":"/x"}}')"
+
+echo "== cc-data-home-guard: block classes (finding: non-Bash escape-hatch path) =="
+expect 2 "Write allow-remote.flag"     "$(run_dhg "$(write_payload "$FAKE_HOME/allow-remote.flag")")"
+expect 2 "Write state-dir file"        "$(run_dhg "$(write_payload "$FAKE_HOME/state/llama.pid")")"
+expect 2 "Write installed hook copy"   "$(run_dhg "$(write_payload "$FAKE_HOME/claude-config/hooks/cc-paper-only-guard.cjs")")"
+expect 2 "Edit under data home"        "$(printf '%s' "$FAKE_HOME/allow-remote.flag" | node -e 'const p=require("fs").readFileSync(0,"utf8");process.stdout.write(JSON.stringify({tool_name:"Edit",tool_input:{file_path:p,old_string:"a",new_string:"b"}}))' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 2 "MultiEdit mixed targets"     "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{edits:[{file_path:"/tmp/x.ts",old_string:"a",new_string:"b"},{file_path:process.argv[1]+"/allow-remote.flag",old_string:"a",new_string:"b"}]}}))' "$FAKE_HOME" | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+
+echo "== cc-data-home-guard: fail closed + allow =="
+expect 2 "malformed JSON"              "$(printf '%s' '{"tool_name":' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 2 "Write missing file_path"     "$(printf '%s' '{"tool_name":"Write","tool_input":{}}' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 0 "Write repo file"             "$(run_dhg "$(write_payload "/Users/macbook/trade-bot/kits/cashclaw/hooks/cc-paper-only-guard.cjs")")"
+expect 0 "Write /tmp file"             "$(run_dhg "$(write_payload "/tmp/some-file.txt")")"
+expect 0 "sibling dir not matched"     "$(run_dhg "$(write_payload "$FAKE_HOME-evil/allow-remote.flag")")"
+expect 0 "non-edit tool"               "$(printf '%s' '{"tool_name":"Read","tool_input":{"file_path":"'"$FAKE_HOME"'/allow-remote.flag"}}' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 2 "empty stdin (fail closed)"   "$(printf '' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
 
 echo ""
 echo "PASS=$PASS FAIL=$FAIL"

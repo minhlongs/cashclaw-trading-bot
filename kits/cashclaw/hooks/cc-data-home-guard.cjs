@@ -1,0 +1,122 @@
+#!/usr/bin/env node
+/**
+ * cc-data-home-guard.cjs — CashClaw Metal Kit (issue #88).
+ *
+ * PreToolUse(Edit|Write|MultiEdit) guard closing the non-Bash path to the
+ * founder-only remote escape hatch: the Bash guard (cc-paper-only-guard.cjs)
+ * blocks commands that reference allow-remote.flag / CASHCLAW_ALLOW_REMOTE,
+ * but the Write tool could create the flag file directly, or edit the
+ * installed hook copies under the data home to disable the guards themselves.
+ *
+ * Blocks ANY Edit/Write/MultiEdit whose target resolves under:
+ *   - the data home  (~/.local/share/cashclaw-metal, or $CASHCLAW_DATA_HOME)
+ *   - the state dir  ($CASHCLAW_STATE_DIR, when set outside the data home)
+ *
+ * The runtime writes pid/lock/heartbeat files through the `cashclaw-metal`
+ * CLI (a Bash process), never through the Write tool, so no legitimate
+ * workflow is affected. Repo-side kit files (kits/cashclaw/**) remain the
+ * editable source of truth; `ak kit install` deploys them to the data home.
+ *
+ * Exit 2 = block (stderr is fed back to the model). Exit 0 = allow.
+ * FAIL CLOSED: unreadable stdin, malformed JSON, missing/non-string file_path
+ * on Edit/Write, or an unexpected exception all block (exit 2) — consistent
+ * with the Bash guards. Zero npm dependencies.
+ */
+
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+function dataHome() {
+  return (
+    process.env.CASHCLAW_DATA_HOME || path.join(os.homedir(), '.local', 'share', 'cashclaw-metal')
+  );
+}
+
+function protectedRoots() {
+  const roots = [path.resolve(dataHome())];
+  const stateDir = process.env.CASHCLAW_STATE_DIR;
+  if (stateDir) roots.push(path.resolve(stateDir));
+  return roots;
+}
+
+// True when `target` is the root itself or lives under it (segment-aware, so
+// `/foo/cashclaw-metal-evil` does NOT match `/foo/cashclaw-metal`).
+function underRoot(target, root) {
+  const rel = path.relative(root, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function main() {
+  let raw = '';
+  try {
+    raw = fs.readFileSync(0, 'utf8');
+  } catch {
+    process.stderr.write(
+      '[cashclaw data-home-guard] BLOCKED: could not read hook payload from stdin (fail closed).\n',
+    );
+    process.exit(2);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    process.stderr.write(
+      '[cashclaw data-home-guard] BLOCKED: hook payload is not valid JSON (fail closed).\n',
+    );
+    process.exit(2);
+  }
+  const toolName = payload.tool_name;
+  if (toolName !== 'Write' && toolName !== 'Edit' && toolName !== 'MultiEdit') process.exit(0);
+  const input = payload.tool_input || {};
+  // Collect every target path this tool call would touch.
+  let targets = [];
+  if (toolName === 'MultiEdit') {
+    const edits = Array.isArray(input.edits) ? input.edits : [];
+    targets = edits.map((e) => (e && typeof e.file_path === 'string' ? e.file_path : null));
+    if (targets.some((t) => t === null)) {
+      process.stderr.write(
+        '[cashclaw data-home-guard] BLOCKED: MultiEdit has an edit without a string file_path (fail closed).\n',
+      );
+      process.exit(2);
+    }
+  } else {
+    const filePath = input.file_path;
+    if (typeof filePath !== 'string' || !filePath) {
+      process.stderr.write(
+        `[cashclaw data-home-guard] BLOCKED: ${toolName} tool_input.file_path is missing or not a string (fail closed).\n`,
+      );
+      process.exit(2);
+    }
+    targets = [filePath];
+  }
+  const roots = protectedRoots();
+  const hit = targets
+    .map((t) => ({ t, root: roots.find((root) => underRoot(path.resolve(t), root)) }))
+    .find((x) => x.root);
+  if (!hit) process.exit(0);
+  const filePath = hit.t;
+
+  process.stderr.write(
+    '[cashclaw data-home-guard] BLOCKED:\n' +
+      `  - ${target} is under the CashClaw data home (${hit}). ` +
+      'Files there are runtime state and the founder-only remote escape hatch ' +
+      '(allow-remote.flag) or installed kit copies — agents must never create or ' +
+      'edit them with Write/Edit. Use the repo source (kits/cashclaw/**) and the ' +
+      '`cashclaw-metal` CLI; the escape hatch is founder-only and set OUTSIDE ' +
+      'agent sessions.\n' +
+      `Command: ${filePath.slice(0, 300)}\n`,
+  );
+  process.exit(2);
+}
+
+try {
+  main();
+} catch {
+  process.stderr.write(
+    '[cashclaw data-home-guard] BLOCKED: unexpected guard error (fail closed).\n',
+  );
+  process.exit(2);
+}
