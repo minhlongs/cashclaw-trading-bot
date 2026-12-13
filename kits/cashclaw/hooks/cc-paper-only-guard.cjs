@@ -55,7 +55,14 @@ const RULES = [
   },
   {
     // Founder-only escape hatch: never self-serviceable from inside a session.
-    re: /allow-remote\.flag|CASHCLAW_ALLOW_REMOTE/,
+    // Matched by PREFIX (not the full `allow-remote.flag` / `CASHCLAW_ALLOW_REMOTE`
+    // literals) so concatenation (`f=allow-remote; touch $f.flag`), brace
+    // expansion (`allow-{remote.flag}`) and glob forms are caught too.
+    // Residual limitation (documented, accepted): a command that merely EXECUTES
+    // a script file whose contents were written via the Write tool cannot be
+    // caught by command-string matching — the real boundary is that remote
+    // operations additionally require founder-held Cloudflare credentials.
+    re: /allow-.?remote|CASHCLAW_ALLOW/i,
     why: 'The remote-access escape hatch (allow-remote.flag / CASHCLAW_ALLOW_REMOTE) is founder-only and must be enabled OUTSIDE agent sessions. Do not create the flag or set the env var yourself — ask the founder.',
   },
   {

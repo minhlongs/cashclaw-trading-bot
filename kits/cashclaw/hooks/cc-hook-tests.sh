@@ -48,6 +48,9 @@ expect 2 "quoted env assignment"      "$(run_hook $GUARD "$(payload 'env "LIVE_T
 expect 2 "touch allow-remote.flag"    "$(run_hook $GUARD "$(payload 'touch ~/.local/share/cashclaw-metal/allow-remote.flag')")"
 expect 2 "set CASHCLAW_ALLOW_REMOTE"  "$(run_hook $GUARD "$(payload 'CASHCLAW_ALLOW_REMOTE=1 wrangler d1 migrations apply x')")"
 expect 2 "rm allow-remote.flag"       "$(run_hook $GUARD "$(payload 'rm -f ~/.local/share/cashclaw-metal/allow-remote.flag')")"
+expect 2 "concatenated flag name"     "$(run_hook $GUARD "$(payload 'f=allow-remote; touch ~/.local/share/cashclaw-metal/$f.flag')")"
+expect 2 "brace-expanded flag name"   "$(run_hook $GUARD "$(payload 'touch ~/.local/share/cashclaw-metal/allow-{remote.flag}')")"
+expect 2 "globbed flag name"          "$(run_hook $GUARD "$(payload 'touch ~/.local/share/cashclaw-metal/allow-remote*.flag')")"
 
 echo "== cc-paper-only-guard: fail closed (finding 1) =="
 expect 2 "malformed JSON"             "$(run_hook $GUARD '{"tool_name":')"
