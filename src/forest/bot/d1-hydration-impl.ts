@@ -25,6 +25,7 @@ async function createBotFromRow(
       id: row.id, config,
       exchangeConfig: { apiKey: '', apiSecret: '', testnet: true, sandbox: true, rateLimitMs: 100 },
       mode: 'paper',
+      skipPersistence: true,
     }, ownerUserId);
     return bot as HydratableBot;
   } catch (err) {

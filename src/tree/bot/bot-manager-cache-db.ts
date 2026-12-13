@@ -76,6 +76,8 @@ export class BotManagerCacheDb {
         {
           id: row.id, config, mode: 'paper',
           exchangeConfig: { apiKey: '', apiSecret: '', testnet: true, sandbox: true, rateLimitMs: 100 },
+          // Row was just read from D1 — re-inserting would fail UNIQUE(bots.id)
+          skipPersistence: true,
         },
         row.user_id,
       );

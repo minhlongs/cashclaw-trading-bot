@@ -23,6 +23,7 @@ export interface CreateBotRequest {
   config: BotConfig;
   exchangeConfig: ExchangeConfig;
   mode: 'paper' | 'live';
+  skipPersistence?: boolean;
 }
 
 export interface CachedBot {

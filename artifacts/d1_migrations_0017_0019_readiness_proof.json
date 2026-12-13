@@ -1,0 +1,123 @@
+{
+  "schema_version": "1.0.0",
+  "gate": "SC13_D1_MIGRATIONS_0017_0019_E2E_RUNTIME_READINESS",
+  "generated_at": "2026-11-18T11:50:00.000Z",
+  "base_commit_sha": "ac2921a7922007566a2f71cb6d76a087790b8ae1",
+  "governance_posture": {
+    "system_mode": "PAPER_ONLY",
+    "live_trading_unlocked": false,
+    "ai_order_authority": false,
+    "g15_status": "HARD_LOCKED",
+    "remote_d1_mutated": false
+  },
+  "migration_chain": {
+    "total_migrations": 19,
+    "range": "0001_initial_schema.sql .. 0019_paper_ledger_positions.sql",
+    "explicit_transaction_wrappers_found": false,
+    "verified_migrations": [
+      {
+        "version": 17,
+        "filename": "0017_paper_ledger_and_leases.sql",
+        "sha256": "48c2487bfc590a3057dab7e5c33d49529967ef73a752e5b0feb0d9bd3d2ca530",
+        "objects_created": [
+          "paper_ledger_accounts",
+          "paper_ledger_journal",
+          "paper_ledger_processed_events",
+          "order_intents",
+          "scheduler_bot_leases",
+          "idx_paper_ledger_journal_bot_seq",
+          "idx_paper_ledger_journal_event_hash",
+          "idx_order_intents_bot_state",
+          "idx_scheduler_bot_leases_expires"
+        ]
+      },
+      {
+        "version": 18,
+        "filename": "0018_add_h3_maker_strategy.sql",
+        "sha256": "ded4acc6d2a82614b737382c4c3bb0a8750279b1623ffcf11237f43227829fd0",
+        "rebuild_strategy": "workerd-safe PRAGMA defer_foreign_keys=ON + _bots_fk_cascade_guard + bots_dg_tmp copy -> DROP TABLE bots -> direct CREATE TABLE bots -> INSERT INTO bots -> DROP TABLE bots_dg_tmp",
+        "allowed_strategies": [
+          "grid",
+          "mean_reversion",
+          "volatility_dca",
+          "h3_maker"
+        ],
+        "recreated_indexes": [
+          "idx_bots_user",
+          "idx_bots_user_id",
+          "idx_bots_status"
+        ],
+        "dangling_bots_dg_tmp_references": 0
+      },
+      {
+        "version": 19,
+        "filename": "0019_paper_ledger_positions.sql",
+        "sha256": "10fab8b2cbda6309abb0b16520905923e9b144e7b77d15ec431f5cbc6d723708",
+        "objects_created": [
+          "paper_ledger_positions",
+          "idx_paper_ledger_positions_bot"
+        ]
+      }
+    ]
+  },
+  "local_wrangler_d1_rehearsal": {
+    "staging_binding": {
+      "database_name": "cashclaw-db-staging",
+      "applied_migrations": [
+        "0017_paper_ledger_and_leases.sql",
+        "0018_add_h3_maker_strategy.sql",
+        "0019_paper_ledger_positions.sql"
+      ],
+      "idempotent_rerun": "No migrations to apply!",
+      "total_d1_migrations_rows": 19,
+      "integrity_check": "ok",
+      "foreign_key_violations": 0
+    },
+    "default_binding": {
+      "database_name": "cashclaw-db",
+      "applied_migrations": [
+        "0017_paper_ledger_and_leases.sql",
+        "0018_add_h3_maker_strategy.sql",
+        "0019_paper_ledger_positions.sql"
+      ],
+      "idempotent_rerun": "No migrations to apply!",
+      "total_d1_migrations_rows": 19,
+      "integrity_check": "ok",
+      "foreign_key_violations": 0
+    }
+  },
+  "e2e_runtime_verification": {
+    "rehearsal_test_suite": "tests/migrations/d1_migrations_0017_0019_rehearsal.test.ts",
+    "e2e_runtime_test_suite": "tests/migrations/d1_migrations_0017_0019_e2e_runtime.test.ts",
+    "verified_flows": [
+      "Fresh 0001..0019 bootstrap, schema catalog check, and idempotent re-execution",
+      "Seeded 0016 -> 0019 upgrade preserving existing bots and all 8 FK-linked child tables + ON DELETE CASCADE proof",
+      "Bot creation & Ed25519 strategy guard: h3_maker persisted (PAPER_FORWARD_ELIGIBLE), H1/H2 blocked (403 STRATEGY_ARCHIVED_FALSIFIED), tampered signature blocked (403 SPEC_VERIFICATION_FAILED), retail strategies tagged UNVERIFIED_RETAIL_SANDBOX",
+      "Atomic multi-table ledger batch commit, mid-batch fault injection rollback proof, and cold-start multi-symbol leveraged spot+perp rehydration with exact BigInt micro-USD parity",
+      "CloudSchedulerCoordinator CAS durable bot lease mutual exclusion, expiry takeover, monotonic fencing_token increment, stale zombie write rejection, and scheduled() cron smoke execution"
+    ],
+    "production_defects_discovered_and_fixed": [
+      {
+        "defect_id": "HYDRATION_DUPLICATE_INSERT_ON_COLD_START",
+        "files": [
+          "src/forest/bot/d1-hydration-impl.ts",
+          "src/tree/bot/bot-manager-factory.ts",
+          "src/tree/bot/bot-manager-types.ts"
+        ],
+        "root_cause": "hydrateFromD1 and loadAllBotsFromD1 called manager.createBot() without skipPersistence, causing persistNewBot() -> insertBot() to execute INSERT INTO bots for rows already present in D1 and throwing SQLITE_CONSTRAINT_PRIMARYKEY (UNIQUE constraint failed: bots.id).",
+        "fix": "Added skipPersistence?: boolean to CreateBotRequest, passed skipPersistence: true during D1 row hydration, and skipped persistNewBot() when skipPersistence is true."
+      },
+      {
+        "defect_id": "UNHANDLED_PROMISE_REJECTION_IN_PERSIST_NEW_BOT",
+        "files": [
+          "src/tree/bot/bot-manager-d1-status.ts",
+          "src/tree/bot/bot-manager-factory.ts"
+        ],
+        "root_cause": "persistNewBot() invoked persistBot() without await or try/catch, and BotManagerFactory.createBot() did not await persistNewBot(), allowing D1 write errors to escape as unhandled rejections and resolving createBot() before D1 insert completion.",
+        "fix": "Awaited persistBot() inside try/catch routing failures to deps.onError, and awaited persistNewBot() inside BotManagerFactory.createBot()."
+      }
+    ]
+  },
+  "rollout_runbook": "docs/governance/d1_migrations_0017_0019_rollout_runbook.md",
+  "verdict": "READY_FOR_HUMAN_STAGING_AND_PRODUCTION_ROLLOUT"
+}
