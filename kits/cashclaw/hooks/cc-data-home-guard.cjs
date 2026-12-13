@@ -41,13 +41,20 @@ function dataHome() {
 // ancestor of the path and re-append the non-existent tail. Returns null
 // only when nothing on the path can be resolved (caller fails closed).
 //
-// IMPORTANT: do NOT pre-normalize with path.resolve before realpath —
-// `path.resolve('~/link/../x')` collapses `..` lexically, while the kernel
-// resolves `..` against the REAL directory the symlink points to. That
-// differential lets `<data-home-parent>/link/../<tail>/allow-remote.flag`
-// evade a lexical comparison. Pass the raw (home-expanded) path to
-// realpathSync and let the kernel do the resolution; path.resolve is only
-// applied to the final joined result.
+// IMPORTANT (two differentials, both verified on this machine):
+// 1. Do NOT pre-normalize with path.resolve before realpath —
+//    `path.resolve('~/link/../x')` collapses `..` lexically, while the
+//    kernel resolves `..` against the REAL directory the symlink points
+//    to. That differential lets `<data-home-parent>/link/../<tail>/
+//    allow-remote.flag` evade a lexical comparison. Pass the raw
+//    (home-expanded) path to realpathSync; path.resolve is only applied
+//    to the final joined result.
+// 2. Use fs.realpathSync.NATIVE, not the JS polyfill. Node's JS
+//    realpathSync normalizes `..` lexically BEFORE hitting the OS, so
+//    `realpathSync('<outside>/link/..')` returns the outside dir while
+//    `realpathSync.native(...)` returns the symlink target's real
+//    location — and writeFileSync lands the file in the target. Only the
+//    native call sees what the kernel (and the write) actually does.
 function expandHome(p) {
   if (p === '~') return os.homedir();
   if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
@@ -59,7 +66,7 @@ function realpathDeep(p) {
   const tail = [];
   for (;;) {
     try {
-      const resolved = fs.realpathSync(cur);
+      const resolved = fs.realpathSync.native(cur);
       const joined = tail.length ? path.join(resolved, ...tail.reverse()) : resolved;
       return path.resolve(joined);
     } catch {
@@ -116,14 +123,22 @@ function main() {
   const toolName = payload.tool_name;
   if (toolName !== 'Write' && toolName !== 'Edit' && toolName !== 'MultiEdit') process.exit(0);
   const input = payload.tool_input || {};
-  // Collect every target path this tool call would touch.
+  // Collect every target path this tool call would touch. Claude Code's
+  // MultiEdit schema puts file_path at the TOP level of tool_input with
+  // edits as [{old_string, new_string}]; some hosts may also carry a
+  // per-edit file_path — check both, and fail closed only when neither
+  // yields a valid path (a top-level file_path alone must NOT be rejected
+  // just because individual edits lack one).
   let targets = [];
   if (toolName === 'MultiEdit') {
+    if (typeof input.file_path === 'string' && input.file_path) targets.push(input.file_path);
     const edits = Array.isArray(input.edits) ? input.edits : [];
-    targets = edits.map((e) => (e && typeof e.file_path === 'string' ? e.file_path : null));
-    if (targets.some((t) => t === null)) {
+    for (const e of edits) {
+      if (e && typeof e.file_path === 'string' && e.file_path) targets.push(e.file_path);
+    }
+    if (targets.length === 0) {
       process.stderr.write(
-        '[cashclaw data-home-guard] BLOCKED: MultiEdit has an edit without a string file_path (fail closed).\n',
+        '[cashclaw data-home-guard] BLOCKED: MultiEdit has no usable file_path (top-level or per-edit) (fail closed).\n',
       );
       process.exit(2);
     }

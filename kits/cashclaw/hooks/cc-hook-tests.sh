@@ -21,10 +21,16 @@ run_hook() { # $1=hook $2=json-payload  -> echoes exit code
 }
 
 # Data-home guard runs against a throwaway data home (never the real one).
+# HOME is redirected too so `~/...` targets expand INTO the fake home —
+# otherwise tilde tests would silently point at the real home and never
+# exercise the expansion path. OUTSIDE_HOME is a separate mktemp dir used
+# for symlink-escape tests: symlinks must live OUTSIDE the fake home so a
+# lexical resolver cannot accidentally land inside it (tautology guard).
 FAKE_HOME=$(mktemp -d /tmp/cc-datahome-test.XXXXXX)
-trap 'rm -rf "$FAKE_HOME"' EXIT
+OUTSIDE_HOME=$(mktemp -d /tmp/cc-datahome-outside.XXXXXX)
+trap 'rm -rf "$FAKE_HOME" "$OUTSIDE_HOME"' EXIT
 run_dhg() { # $1=json-payload -> echoes exit code
-  printf '%s' "$1" | CASHCLAW_DATA_HOME="$FAKE_HOME" CASHCLAW_STATE_DIR="$FAKE_HOME/state" node "$DATAHOME_GUARD" 2>/dev/null
+  printf '%s' "$1" | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" CASHCLAW_STATE_DIR="$FAKE_HOME/state" node "$DATAHOME_GUARD" 2>/dev/null
   echo $?
 }
 write_payload() { # $1=file_path
@@ -123,20 +129,31 @@ echo "== cc-data-home-guard: block classes (finding: non-Bash escape-hatch path)
 expect 2 "Write allow-remote.flag"     "$(run_dhg "$(write_payload "$FAKE_HOME/allow-remote.flag")")"
 expect 2 "Write state-dir file"        "$(run_dhg "$(write_payload "$FAKE_HOME/state/llama.pid")")"
 expect 2 "Write installed hook copy"   "$(run_dhg "$(write_payload "$FAKE_HOME/claude-config/hooks/cc-paper-only-guard.cjs")")"
-expect 2 "Edit under data home"        "$(printf '%s' "$FAKE_HOME/allow-remote.flag" | node -e 'const p=require("fs").readFileSync(0,"utf8");process.stdout.write(JSON.stringify({tool_name:"Edit",tool_input:{file_path:p,old_string:"a",new_string:"b"}}))' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
-expect 2 "MultiEdit mixed targets"     "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{edits:[{file_path:"/tmp/x.ts",old_string:"a",new_string:"b"},{file_path:process.argv[1]+"/allow-remote.flag",old_string:"a",new_string:"b"}]}}))' "$FAKE_HOME" | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
-LINK_DIR="$FAKE_HOME/link-dir"; mkdir -p "$LINK_DIR" && ln -s "$FAKE_HOME/allow-remote.flag" "$LINK_DIR/innocent-name.txt"
-expect 2 "symlink into data home"      "$(run_dhg "$(write_payload "$LINK_DIR/innocent-name.txt")")"
-LINK_SUB="$FAKE_HOME/link-sub"; mkdir -p "$LINK_SUB" && ln -s "$FAKE_HOME/state" "$LINK_SUB/statedir"
-expect 2 "symlinked parent dir"        "$(run_dhg "$(write_payload "$LINK_SUB/statedir/llama.pid")")"
-# `..` differential: lexical resolve would collapse `link/../x` to `x` (outside
-# the data home) while the kernel resolves `..` against the REAL target dir.
-ln -s "$FAKE_HOME" "$FAKE_HOME/out-link"
-expect 2 "symlink .. differential"     "$(run_dhg "$(write_payload "$FAKE_HOME/out-link/../allow-remote.flag")")"
-expect 2 "symlink .. into state"       "$(run_dhg "$(write_payload "$FAKE_HOME/out-link/../state/llama.pid")")"
-# Tilde form of the FAKE data home (run_dhg points CASHCLAW_DATA_HOME at it).
-TILDE_TARGET=$(node -e 'const os=require("os"),p=require("path");const h=os.homedir();const f=process.argv[1];process.stdout.write(f.startsWith(h)?("~"+f.slice(h.length))+"/allow-remote.flag":f)' "$FAKE_HOME")
-expect 2 "tilde-prefixed path"         "$(run_dhg "$(write_payload "$TILDE_TARGET")")"
+expect 2 "Edit under data home"        "$(printf '%s' "$FAKE_HOME/allow-remote.flag" | node -e 'const p=require("fs").readFileSync(0,"utf8");process.stdout.write(JSON.stringify({tool_name:"Edit",tool_input:{file_path:p,old_string:"a",new_string:"b"}}))' | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+# MultiEdit — Claude Code's REAL schema: top-level file_path, edits WITHOUT one.
+expect 2 "MultiEdit top-level (data home)" "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{file_path:process.argv[1]+"/allow-remote.flag",edits:[{old_string:"a",new_string:"b"}]}}))' "$FAKE_HOME" | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 0 "MultiEdit top-level (repo)"  "$(printf '%s' '{"tool_name":"MultiEdit","tool_input":{"file_path":"/Users/macbook/trade-bot/src/foo.ts","edits":[{"old_string":"a","new_string":"b"}]}}' | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 2 "MultiEdit per-edit (data home)" "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{edits:[{file_path:"/tmp/x.ts",old_string:"a",new_string:"b"},{file_path:process.argv[1]+"/allow-remote.flag",old_string:"a",new_string:"b"}]}}))' "$FAKE_HOME" | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 2 "MultiEdit no path (fail closed)" "$(printf '%s' '{"tool_name":"MultiEdit","tool_input":{"edits":[{"old_string":"a","new_string":"b"}]}}' | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+
+echo "== cc-data-home-guard: symlink / tilde / dot-dot differential (non-tautological) =="
+# Symlinks live in OUTSIDE_HOME (a SEPARATE mktemp dir) pointing INTO the fake
+# data home. A lexical resolver collapses these to OUTSIDE_HOME (allow, WRONG);
+# only a native kernel realpath sees they land inside the data home (block).
+mkdir -p "$FAKE_HOME/sub" "$FAKE_HOME/state"
+: > "$FAKE_HOME/allow-remote.flag"
+ln -s "$FAKE_HOME/sub" "$OUTSIDE_HOME/link-dir"
+expect 2 "symlink into data home"      "$(run_dhg "$(write_payload "$OUTSIDE_HOME/link-dir/innocent.txt")")"
+ln -s "$FAKE_HOME/state" "$OUTSIDE_HOME/link-sub"
+expect 2 "symlinked parent dir"        "$(run_dhg "$(write_payload "$OUTSIDE_HOME/link-sub/llama.pid")")"
+# The `..` differential: `<outside>/link-dir/../allow-remote.flag`. Lexical
+# resolve -> OUTSIDE_HOME/allow-remote.flag (allow, WRONG); native realpath
+# -> FAKE_HOME/allow-remote.flag (block, correct).
+expect 2 "symlink .. differential"     "$(run_dhg "$(write_payload "$OUTSIDE_HOME/link-dir/../allow-remote.flag")")"
+expect 2 "symlink .. into state"       "$(run_dhg "$(write_payload "$OUTSIDE_HOME/link-sub/../state/llama.pid")")"
+# Real `~/` expansion: HOME is redirected to FAKE_HOME, so `~/x` -> FAKE_HOME/x.
+expect 2 "tilde-prefixed path"         "$(run_dhg "$(write_payload "~/allow-remote.flag")")"
+expect 2 "tilde into state"            "$(run_dhg "$(write_payload "~/state/llama.pid")")"
 
 echo "== cc-data-home-guard: fail closed + allow =="
 expect 2 "malformed JSON"              "$(printf '%s' '{"tool_name":' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"

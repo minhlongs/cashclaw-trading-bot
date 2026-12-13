@@ -69,9 +69,18 @@ const RULES = [
     // script-file indirection still evade command-string matching. The
     // structural backstop is cc-data-home-guard.cjs (blocks Write/Edit/
     // MultiEdit under the data home, so the flag file cannot be created or
-    // the installed guards tampered with via tools) plus the fact that
-    // remote operations additionally require founder-held Cloudflare
-    // credentials.
+    // the installed guards tampered with via tools).
+    //
+    // THREAT MODEL (honest): these PreToolUse hooks are OPERATIONAL
+    // GUARDRAILS against accidents and drift — NOT an OS sandbox against a
+    // hostile agent. They run under the SAME macOS UID as the free Bash
+    // tool, so a determined agent can bypass them (`rm`/`node -e` against
+    // the data home, split-variable command strings). The real boundary is
+    // that the wrangler OAuth session AND the Cloudflare account are the
+    // founder's: agent and founder share this UID, so the OAuth token is an
+    // ambient credential, not an OS-isolated secret. True hostile-agent
+    // isolation requires a separate macOS user (or removing the ambient
+    // wrangler OAuth from the desk machine) — out of scope for #88.
     re: /allow-.?remote|CASHCLAW_ALLOW/i,
     why: 'The remote-access escape hatch (allow-remote.flag / CASHCLAW_ALLOW_REMOTE) is founder-only and must be enabled OUTSIDE agent sessions. Do not create the flag or set the env var yourself — ask the founder.',
   },
