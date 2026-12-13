@@ -97,8 +97,8 @@ export class BotManagerFactory implements BotFactoryDelegate {
     const exchange = this.getOrCreateQueuedExchange((req.config.exchange ?? 'binance') as ExchangeId, req.mode, req.config.capital);
     const bot = this.instantiateSafeBot(req.id, req.config, exchange, effectiveUserId);
     this.cache.cacheBot(bot, effectiveUserId);
-    if (effectiveUserId) {
-      persistNewBot({
+    if (effectiveUserId && !req.skipPersistence) {
+      await persistNewBot({
         botId: req.id, userId: effectiveUserId, config: req.config, capital: req.config.capital,
         onLog: this.deps.onLog, onError: this.deps.onError,
       });

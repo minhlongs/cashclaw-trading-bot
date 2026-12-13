@@ -44,3 +44,6 @@ verification_lab/.pytest_cache/
 # The G2 data-provenance table is the lineage record, not bulk data: it is a
 # small table that has to travel with the report that cites it.
 !artifacts/*.parquet
+
+# D1 SQL dumps (user records / encrypted creds) — never commit per rollout runbook
+backups/

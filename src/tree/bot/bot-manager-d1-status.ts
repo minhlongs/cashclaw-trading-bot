@@ -26,13 +26,20 @@ export interface D1CallbackDeps {
 }
 
 export async function persistNewBot(deps: D1CallbackDeps): Promise<void> {
-  persistBot(deps.userId, {
-    id: deps.botId,
-    config: deps.config,
-    capital: deps.capital,
-    name: deps.config.name || deps.botId,
-    strategy: deps.config.strategy,
-    pair: deps.config.symbol,
-    exchange: deps.config.exchange,
-  });
+  try {
+    await persistBot(deps.userId, {
+      id: deps.botId,
+      config: deps.config,
+      capital: deps.capital,
+      name: deps.config.name || deps.botId,
+      strategy: deps.config.strategy,
+      pair: deps.config.symbol,
+      exchange: deps.config.exchange,
+    });
+  } catch (error) {
+    deps.onError(
+      error instanceof Error ? error : new Error(String(error)),
+      `d1-adapter:persistBot:${deps.botId}`,
+    );
+  }
 }
