@@ -198,8 +198,30 @@ async function main(): Promise<void> {
 
     const startedMs = Date.now();
     await scheduled(event, env, ctx);
+    // Lease observability: scheduled() acquires a D1 CAS lease and releases it
+    // fenced in `finally`. Log the post-tick state so acquire+release is visible
+    // per tick (a released lease has expires_at_ms <= now; fencing_token counts
+    // acquires). Inspect failures never mask the tick result.
+    let leaseState = 'no-lease-row';
+    try {
+      const rows = db
+        .prepare(
+          'SELECT bot_id, holder_id, fencing_token, expires_at_ms FROM scheduler_bot_leases',
+        )
+        .all() as Array<{ bot_id: string; holder_id: string; fencing_token: number; expires_at_ms: number }>;
+      const nowMs = Date.now();
+      leaseState =
+        rows
+          .map(
+            (r) =>
+              `${r.bot_id}:fence=${r.fencing_token}:holder=${r.holder_id}:${r.expires_at_ms <= nowMs ? 'released' : 'HELD'}`,
+          )
+          .join(' ') || 'no-lease-row';
+    } catch {
+      leaseState = 'lease-inspect-failed';
+    }
     console.log(
-      `[cron-tick] ok isolate=${isolateId} sqlite=${path.basename(sqlitePath)} elapsedMs=${Date.now() - startedMs}`,
+      `[cron-tick] ok isolate=${isolateId} sqlite=${path.basename(sqlitePath)} lease[${leaseState}] elapsedMs=${Date.now() - startedMs}`,
     );
   } finally {
     db.close();

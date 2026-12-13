@@ -16,15 +16,17 @@
  *
  * Commands:
  *   cashclaw-metal doctor [--json]        Hardware, binaries, model, D1 state, ports, attach detection
- *   cashclaw-metal setup                  Provision state dirs, Spotlight guards, API key
+ *   cashclaw-metal setup                  Provision state dirs, Spotlight guards, API key, kit, launchd agent
  *   cashclaw-metal start [--backend-only] Boot gateway (:8093) + app (:8787) + ticker; attach-or-boot :8090
- *   cashclaw-metal stop                   Stop ticker/app/gateway; :8090 only if CashClaw booted it
+ *   cashclaw-metal stop                   Bootout launchd agent; stop ticker/app/gateway; :8090 only if booted
  *   cashclaw-metal restart                stop + start
- *   cashclaw-metal status [--json]        Live gateway/backend/app/ticker/D1 health
+ *   cashclaw-metal status [--json]        Live gateway/backend/app/ticker/D1/launchd health
  *   cashclaw-metal hud                    Write state/hud-status.txt for the statusline
  *   cashclaw-metal d1 migrate|preflight|status
  *   cashclaw-metal gate                   npm run quality:gate
- *   cashclaw-metal bench                  (Phase 3) TTFT/decode benchmark stub
+ *   cashclaw-metal bench [--runs=N] [--max-tokens=N]
+ *                                         TTFT + decode tok/s benchmark through gateway :8093
+ *   cashclaw-metal supervise              (launchd-only) keep the stack alive; never run by hand
  *   cashclaw-metal ui                     Open the local app on :8787
  *
  * Env overrides: CASHCLAW_DATA_HOME, CASHCLAW_STATE_DIR, CASHCLAW_REPO_ROOT, CASHCLAW_BIN_DIR,
@@ -493,6 +495,107 @@ function spawnDetached(bin, args, { logFile, env = {}, cwd } = {}) {
   child.unref();
   return child;
 }
+
+// ---------------------------------------------------------------------------
+// launchd (reboot-proof 24/7 desk — Founder decision #3, same posture as PolyKit)
+// ---------------------------------------------------------------------------
+const LAUNCHD_LABEL = 'com.cashclaw.metal';
+
+function launchAgentPlistPath() {
+  return path.join(HOME, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
+}
+
+function launchdJobLoaded() {
+  try {
+    execFileSync('launchctl', ['print', `gui/${process.getuid()}/${LAUNCHD_LABEL}`], {
+      stdio: 'ignore',
+      timeout: 5000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function launchdBootout() {
+  try {
+    spawnSync('launchctl', ['bootout', `gui/${process.getuid()}/${LAUNCHD_LABEL}`], {
+      stdio: 'ignore',
+      timeout: 10_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function renderLaunchAgentPlist(cfg) {
+  const tmplPath = path.join(SCRIPT_DIR, 'templates', `${LAUNCHD_LABEL}.plist.tmpl`);
+  if (!fs.existsSync(tmplPath)) return null;
+  return fs
+    .readFileSync(tmplPath, 'utf8')
+    .replaceAll('{{NODE_BIN}}', process.execPath)
+    .replaceAll('{{REPO_ROOT}}', cfg.repoRoot)
+    .replaceAll('{{USER_HOME}}', HOME)
+    .replaceAll('{{DATA_HOME}}', cfg.dataHome)
+    .replaceAll('{{STATE_DIR}}', cfg.stateDir);
+}
+
+// launchd teardown after bootout is async; an immediate bootstrap can hit a
+// transient "Bootstrap failed: 5: Input/output error". Retry briefly and treat
+// "job already loaded" as success (idempotent re-install).
+function launchdBootstrapWithRetry(dest, attempts = 4) {
+  let lastErr = '';
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (launchdJobLoaded()) return { ok: true };
+    const res = spawnSync('launchctl', ['bootstrap', `gui/${process.getuid()}`, dest], {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    if (res.status === 0 || launchdJobLoaded()) return { ok: true };
+    lastErr = (res.stderr || res.stdout || '').trim().slice(-200);
+    if (attempt < attempts) spawnSync('sleep', ['2'], { timeout: 5_000 });
+  }
+  return { ok: false, error: lastErr };
+}
+
+function installLaunchAgent(cfg) {
+  const xml = renderLaunchAgentPlist(cfg);
+  if (!xml) {
+    console.warn('[cashclaw-metal] plist template missing — skipping launchd install');
+    return { ok: false, skipped: true };
+  }
+  const dest = launchAgentPlistPath();
+  try {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, xml, { mode: 0o644 });
+  } catch (err) {
+    console.warn(`[cashclaw-metal] could not write ${dest}: ${err.message}`);
+    return { ok: false, skipped: false };
+  }
+  launchdBootout(); // best effort — makes re-install idempotent
+  const res = launchdBootstrapWithRetry(dest);
+  if (!res.ok) {
+    console.warn(`[cashclaw-metal] launchctl bootstrap failed: ${res.error}`);
+    return { ok: false, skipped: false };
+  }
+  console.log(`[cashclaw-metal] launchd agent ${LAUNCHD_LABEL} installed + loaded (${dest})`);
+  return { ok: true, skipped: false };
+}
+
+function ensureLaunchAgentLoaded(cfg) {
+  if (!fs.existsSync(launchAgentPlistPath())) return { ok: false, skipped: true };
+  if (launchdJobLoaded()) return { ok: true, skipped: true, already: true };
+  launchdBootout();
+  const res = launchdBootstrapWithRetry(launchAgentPlistPath());
+  if (!res.ok) {
+    console.warn(`[cashclaw-metal] launchctl bootstrap failed: ${res.error}`);
+    return { ok: false, skipped: false };
+  }
+  console.log(`[cashclaw-metal] launchd agent ${LAUNCHD_LABEL} loaded (reboot-proof)`);
+  return { ok: true, skipped: false };
+}
+
 // ---------------------------------------------------------------------------
 // Backend mode detection (attach PolyKit vs boot own vs down)
 // ---------------------------------------------------------------------------
@@ -576,10 +679,10 @@ async function bootBackend(cfg) {
   );
 }
 
-async function startGateway(cfg, upstreamTokenFile) {
+async function startGateway(cfg, upstreamTokenFile, { quiet = false } = {}) {
   const running = findRunningGatewayPids(cfg.gatewayPort);
   if (running.length > 0 && (await probeGatewayHealth(cfg))) {
-    console.log(`[cashclaw-metal] gateway already running on :${cfg.gatewayPort} (pid ${running[0].pid})`);
+    if (!quiet) console.log(`[cashclaw-metal] gateway already running on :${cfg.gatewayPort} (pid ${running[0].pid})`);
     return running[0].pid;
   }
   if (running.length > 0) {
@@ -608,7 +711,7 @@ async function startGateway(cfg, upstreamTokenFile) {
   for (let i = 0; i < 25; i++) {
     await sleep(120);
     if (await probeGatewayHealth(cfg)) {
-      console.log(`[cashclaw-metal] gateway healthy on :${cfg.gatewayPort} (pid ${child.pid})`);
+      if (!quiet) console.log(`[cashclaw-metal] gateway healthy on :${cfg.gatewayPort} (pid ${child.pid})`);
       return child.pid;
     }
   }
@@ -617,14 +720,14 @@ async function startGateway(cfg, upstreamTokenFile) {
   );
 }
 
-async function startApp(cfg) {
+async function startApp(cfg, { quiet = false } = {}) {
   const workerJs = path.join(cfg.repoRoot, '.open-next', 'worker.js');
   if (!fs.existsSync(workerJs)) {
     throw new Error(`.open-next/worker.js missing — run \`npm run build:worker\` in ${cfg.repoRoot} first.`);
   }
   const running = listProcsByRegex(new RegExp(`local-app-runner\\.mjs\\b.*--port\\s+${cfg.appPort}\\b`));
   if (running.length > 0 && (await probeAppHealth(cfg))) {
-    console.log(`[cashclaw-metal] app already running on :${cfg.appPort} (pid ${running[0].pid})`);
+    if (!quiet) console.log(`[cashclaw-metal] app already running on :${cfg.appPort} (pid ${running[0].pid})`);
     return running[0].pid;
   }
   const args = [
@@ -641,7 +744,7 @@ async function startApp(cfg) {
       throw new Error(`app runner exited during boot.\n--- app.log tail ---\n${tailFile(cfg.paths.appLog, 30)}`);
     }
     if (await probeAppHealth(cfg)) {
-      console.log(`[cashclaw-metal] app healthy on :${cfg.appPort} (pid ${child.pid})`);
+      if (!quiet) console.log(`[cashclaw-metal] app healthy on :${cfg.appPort} (pid ${child.pid})`);
       return child.pid;
     }
   }
@@ -650,7 +753,7 @@ async function startApp(cfg) {
   );
 }
 
-async function startTicker(cfg) {
+async function startTicker(cfg, { quiet = false } = {}) {
   const running = listProcsByRegex(/local-cron-ticker\.mjs\b/);
   if (running.length > 0) {
     // Guard against stale heartbeat false-positives: a live ticker refreshes
@@ -664,7 +767,7 @@ async function startTicker(cfg) {
     }
     const fresh = hb && Date.now() - Number(hb.lastTickMs || hb.startedAtMs || 0) < 700_000;
     if (fresh) {
-      console.log(`[cashclaw-metal] ticker already running (pid ${running[0].pid})`);
+      if (!quiet) console.log(`[cashclaw-metal] ticker already running (pid ${running[0].pid})`);
       return running[0].pid;
     }
     console.log(`[cashclaw-metal] ticker match pid ${running[0].pid} has stale heartbeat — restarting`);
@@ -689,7 +792,7 @@ async function startTicker(cfg) {
     env: { CASHCLAW_REPO_ROOT: cfg.repoRoot },
   });
   writeSecureFile(cfg.paths.tickerPid, `${child.pid}\n`);
-  console.log(`[cashclaw-metal] cron ticker started (pid ${child.pid}, every 300s)`);
+  if (!quiet) console.log(`[cashclaw-metal] cron ticker started (pid ${child.pid}, every 300s)`);
   return child.pid;
 }
 
@@ -709,6 +812,8 @@ async function cmdStart(cfg, opts = {}) {
         throw new Error(`Backend :${cfg.backendPort} is down and --backend-only was passed; nothing to attach to.`);
       }
       pid = await bootBackend(cfg);
+      backend.mode = 'booted';
+      backend.pid = pid;
     } else {
       console.log(
         `[cashclaw-metal] backend ${backend.mode} on :${cfg.backendPort} (pid ${backend.pid}, RSS ${backend.rssGb.toFixed(1)} GB, healthy=${backend.healthy}) — not spawning a second model`,
@@ -724,6 +829,9 @@ async function cmdStart(cfg, opts = {}) {
     await startApp(cfg);
     await startTicker(cfg);
     console.log('[cashclaw-metal] stack up: gateway :%d -> backend :%d (%s) | app :%d | ticker 300s', cfg.gatewayPort, cfg.backendPort, backend.mode, cfg.appPort);
+    // Reboot-proofing: if the launchd agent is installed, make sure it is loaded
+    // (no-op when already loaded). The supervise loop it runs is idempotent.
+    ensureLaunchAgentLoaded(cfg);
   } finally {
     try {
       fs.unlinkSync(cfg.paths.startLock);
@@ -731,6 +839,40 @@ async function cmdStart(cfg, opts = {}) {
       // ignore
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// supervise — foreground loop run by launchd (com.cashclaw.metal, KeepAlive).
+// Ensures backend (attach-or-boot), gateway, app and ticker every 30s.
+// ---------------------------------------------------------------------------
+async function cmdSupervise(cfg) {
+  ensureSecureDir(cfg.dataHome);
+  ensureSecureDir(cfg.stateDir);
+  let stopping = false;
+  const onSignal = () => {
+    stopping = true;
+  };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+  console.log(`[cashclaw-metal] supervise loop started (pid ${process.pid}, check every 30s)`);
+  while (!stopping) {
+    try {
+      const backend = await detectBackendMode(cfg);
+      if (backend.mode === 'down') {
+        console.log(`[cashclaw-metal] supervise: backend :${cfg.backendPort} down — booting own llama`);
+        await bootBackend(cfg);
+      }
+      const mode = (await detectBackendMode(cfg)).mode;
+      const upstreamTokenFile = upstreamTokenFileFor(cfg, mode);
+      await startGateway(cfg, upstreamTokenFile, { quiet: true });
+      await startApp(cfg, { quiet: true });
+      await startTicker(cfg, { quiet: true });
+    } catch (err) {
+      console.error(`[cashclaw-metal] supervise iteration failed: ${err?.message || err}`);
+    }
+    for (let i = 0; i < 30 && !stopping; i++) await sleep(1000);
+  }
+  console.log('[cashclaw-metal] supervise loop exiting (signal received)');
 }
 
 function killPidFile(cfg, pidFile, label, commandRe) {
@@ -785,7 +927,13 @@ function listenersOnPort(port) {
 }
 
 async function cmdStop(cfg) {
-  // Order: ticker -> app -> gateway -> backend (backend ONLY if we booted it).
+  // Order: launchd agent -> ticker -> app -> gateway -> backend (backend ONLY if we booted it).
+  // Bootout first: KeepAlive would otherwise resurrect the supervise loop (and the
+  // stack it ensures) while we are killing components.
+  if (launchdJobLoaded()) {
+    launchdBootout();
+    console.log(`[cashclaw-metal] launchd agent ${LAUNCHD_LABEL} booted out`);
+  }
   killPidFile(cfg, cfg.paths.tickerPid, 'ticker', /local-cron-ticker\.mjs\b/);
   killPidFile(cfg, cfg.paths.appPid, 'app', /local-app-runner\.mjs\b/);
 
@@ -907,6 +1055,10 @@ async function collectStatus(cfg) {
     heartbeat = null;
   }
   const d1 = await d1Status(cfg);
+  const launchd = {
+    installed: fs.existsSync(launchAgentPlistPath()),
+    loaded: launchdJobLoaded(),
+  };
   return {
     ts: new Date().toISOString(),
     backend,
@@ -914,6 +1066,7 @@ async function collectStatus(cfg) {
     app: { up: appUp, pid: appProcs[0]?.pid ?? null },
     ticker: { alive: tickerProcs.length > 0, pid: tickerProcs[0]?.pid ?? null, heartbeat },
     d1,
+    launchd,
   };
 }
 
@@ -939,6 +1092,9 @@ function fmtStatusLines(s) {
   lines.push(
     `  d1 local        ${d.ok ? 'ok' : 'MISSING'}       tables ${d.tables ?? '-'}  leases ${d.leaseRows >= 0 ? `${d.leaseRows} rows` : d.ok ? 'NO TABLE — run d1 migrate' : d.error || 'n/a'}`,
   );
+  if (s.launchd) {
+    lines.push(`  launchd         ${s.launchd.loaded ? 'loaded' : s.launchd.installed ? 'installed, NOT loaded' : 'not installed'} (${LAUNCHD_LABEL})`);
+  }
   return lines;
 }
 
@@ -1073,6 +1229,65 @@ async function cmdDoctor(cfg, opts = {}) {
   if (fails.length > 0) process.exitCode = 1;
 }
 
+// ---------------------------------------------------------------------------
+// Kit install (Phase 2): delegate packaging to `ak kit` (no bespoke installer).
+// The kit content lives at <repo>/kits/cashclaw; it is installed into the
+// ISOLATED desk config home <dataHome>/claude-config via AGENTKIT_CLAUDE_HOME
+// (install-time var read by `ak kit`) so the real ~/.claude is never touched.
+// Claude Code reads the isolated home at RUNTIME via CLAUDE_CONFIG_DIR —
+// launch desk sessions with:
+//   CLAUDE_CONFIG_DIR=~/.local/share/cashclaw-metal/claude-config claude
+// ---------------------------------------------------------------------------
+function kitDirFor(cfg) {
+  return path.join(cfg.repoRoot, 'kits', 'cashclaw');
+}
+
+function installKit(cfg) {
+  const kitDir = kitDirFor(cfg);
+  const kitsDir = path.join(cfg.repoRoot, 'kits');
+  if (!fs.existsSync(path.join(kitDir, 'kit.yaml'))) {
+    console.warn(`[cashclaw-metal] kit not found at ${kitDir} — skipping kit install`);
+    return { ok: false, skipped: true };
+  }
+  const akBin = whichSync('ak', [cfg.binDir]);
+  if (!akBin) {
+    console.warn('[cashclaw-metal] `ak` CLI not found on PATH — skipping kit install (AgentKit not installed?)');
+    return { ok: false, skipped: true };
+  }
+  const claudeHome = path.join(cfg.dataHome, 'claude-config');
+  ensureSecureDir(claudeHome);
+  const runAk = (args) => {
+    try {
+      return spawnSync(akBin, args, {
+        encoding: 'utf8',
+        timeout: 120_000,
+        env: { ...process.env, AGENTKIT_CLAUDE_HOME: claudeHome },
+      });
+    } catch (err) {
+      return { status: 1, stdout: '', stderr: err.message };
+    }
+  };
+  // Converge: uninstall any previous install (best effort — harmless when
+  // nothing is installed), then install fresh. `ak kit install --force` is
+  // avoided because its stale-target reconcile is broken for local kits
+  // (hashes paths that were never emitted).
+  const receiptDir = path.join(HOME, '.agentkit', 'adapters', 'claude-code', 'cashclaw');
+  if (fs.existsSync(receiptDir)) {
+    runAk(['kit', 'uninstall', 'cashclaw', '--global', '--yes', '--json']);
+  }
+  console.log(`[cashclaw-metal] installing kit into isolated CLAUDE home: ${claudeHome}`);
+  const res = runAk(['kit', 'install', 'cashclaw', '--local', '--kits-dir', kitsDir, '--global', '--yes', '--json']);
+  const out = `${res.stdout || ''}${res.stderr || ''}`;
+  if (res.status !== 0) {
+    console.warn(`[cashclaw-metal] kit install exited ${res.status}: ${out.slice(-400)}`);
+    return { ok: false, skipped: false };
+  }
+  const guard = path.join(claudeHome, 'hooks', 'cc-paper-only-guard.cjs');
+  const ok = fs.existsSync(guard);
+  if (!ok) console.warn(`[cashclaw-metal] kit install reported success but ${guard} is missing`);
+  return { ok, skipped: false };
+}
+
 function cmdSetup(cfg) {
   ensureSecureDir(cfg.dataHome);
   ensureSecureDir(cfg.stateDir);
@@ -1081,10 +1296,19 @@ function cmdSetup(cfg) {
   touchNeverIndex(cfg.dataHome);
   ensureGitExcludeNeverIndex(cfg.repoRoot);
   const token = ensureApiKey(cfg);
+  const kit = installKit(cfg);
+  const launchd = installLaunchAgent(cfg);
   console.log('[cashclaw-metal] setup complete');
   console.log(`  data home : ${cfg.dataHome} (0700)`);
   console.log(`  api key   : ${cfg.apiKeyFile} (0600, ${token.slice(0, 11)}...)`);
   console.log(`  state     : ${cfg.stateDir}`);
+  console.log(
+    `  kit       : ${kit.skipped ? 'SKIPPED (see warning above)' : kit.ok ? 'installed' : 'FAILED'} -> ${path.join(cfg.dataHome, 'claude-config')}`,
+  );
+  console.log(
+    `  launchd   : ${launchd.skipped ? 'SKIPPED (template missing)' : launchd.ok ? `${LAUNCHD_LABEL} loaded (24/7 KeepAlive)` : 'FAILED (see warning above)'}`,
+  );
+  console.log(`  desk shell: CLAUDE_CONFIG_DIR=${path.join(cfg.dataHome, 'claude-config')} claude`);
   console.log('  next      : cashclaw-metal doctor && cashclaw-metal d1 migrate && cashclaw-metal start');
 }
 
@@ -1093,8 +1317,119 @@ function cmdGate(cfg) {
   process.exitCode = res.status ?? 1;
 }
 
-function cmdBench() {
-  console.log('[cashclaw-metal] bench: Phase 3 (TTFT/decode benchmark) — not implemented yet. See docs/governance/cashclaw-metal-kit-plan.md');
+// ---------------------------------------------------------------------------
+// bench — TTFT + decode tok/s through the local gateway (:8093 -> :8090)
+// ---------------------------------------------------------------------------
+async function benchOnce(cfg, token, maxTokens) {
+  const t0 = performance.now();
+  const res = await fetch(`http://127.0.0.1:${cfg.gatewayPort}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      model: 'qwen4-local',
+      messages: [{ role: 'user', content: 'Count from 1 to 30, one number per line. Nothing else.' }],
+      max_tokens: maxTokens,
+      temperature: 0,
+      stream: true,
+      stream_options: { include_usage: true },
+    }),
+  });
+  if (!res.ok || !res.body) {
+    let detail = '';
+    try {
+      detail = (await res.text()).slice(0, 200);
+    } catch {
+      // ignore
+    }
+    throw new Error(`gateway responded ${res.status}${detail ? `: ${detail}` : ''}`);
+  }
+  let ttftMs = null;
+  let contentChunks = 0;
+  let usageTokens = null;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') continue;
+      let j;
+      try {
+        j = JSON.parse(data);
+      } catch {
+        continue;
+      }
+      if (j.usage && typeof j.usage.completion_tokens === 'number') usageTokens = j.usage.completion_tokens;
+      const delta = j.choices?.[0]?.delta?.content;
+      if (typeof delta === 'string' && delta.length > 0) {
+        if (ttftMs == null) ttftMs = Math.round(performance.now() - t0);
+        contentChunks += 1;
+      }
+    }
+  }
+  const totalMs = Math.round(performance.now() - t0);
+  const completionTokens = usageTokens ?? contentChunks;
+  const decodeMs = ttftMs != null ? Math.max(1, totalMs - ttftMs) : totalMs;
+  return {
+    ttftMs,
+    totalMs,
+    completionTokens,
+    tokenSource: usageTokens != null ? 'usage' : 'chunk-count',
+    tokPerSec: Number(((completionTokens / decodeMs) * 1000).toFixed(1)),
+  };
+}
+
+async function cmdBench(cfg, opts = {}) {
+  const runs = Number.isInteger(opts.runs) && opts.runs > 0 ? opts.runs : 3;
+  const maxTokens = Number.isInteger(opts.maxTokens) && opts.maxTokens > 0 ? opts.maxTokens : 96;
+  const token = readExpectedToken(cfg.apiKeyFile, '');
+  if (!token) {
+    console.error(`[cashclaw-metal] no API key at ${cfg.apiKeyFile} — run \`cashclaw-metal setup\``);
+    process.exitCode = 1;
+    return;
+  }
+  if (!(await probeGatewayHealth(cfg))) {
+    console.error(`[cashclaw-metal] gateway :${cfg.gatewayPort} not healthy — run \`cashclaw-metal start\``);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`[cashclaw-metal] bench — ${runs} streaming run(s), max_tokens=${maxTokens}, via :${cfg.gatewayPort}`);
+  const results = [];
+  for (let i = 0; i < runs; i++) {
+    try {
+      const r = await benchOnce(cfg, token, maxTokens);
+      results.push(r);
+      console.log(
+        `  run ${i + 1}/${runs}: TTFT ${r.ttftMs ?? '-'}ms | decode ${r.tokPerSec} tok/s | ${r.completionTokens} tok (${r.tokenSource}) | total ${r.totalMs}ms`,
+      );
+    } catch (err) {
+      console.error(`  run ${i + 1}/${runs} FAILED: ${err?.message || err}`);
+    }
+    if (i < runs - 1) await sleep(1500);
+  }
+  if (results.length === 0) {
+    console.error('[cashclaw-metal] bench: all runs failed');
+    process.exitCode = 1;
+    return;
+  }
+  const med = (xs) => {
+    const s = [...xs].sort((a, b) => a - b);
+    const mid = Math.floor(s.length / 2);
+    return s.length % 2 ? s[mid] : Math.round((s[mid - 1] + s[mid]) / 2);
+  };
+  console.log(
+    `[cashclaw-metal] bench summary (${results.length}/${runs} ok): TTFT median ${med(results.map((r) => r.ttftMs ?? 0))}ms | decode median ${med(results.map((r) => r.tokPerSec))} tok/s`,
+  );
+  const out = path.join(cfg.stateDir, 'bench-last.json');
+  writeSecureFile(out, `${JSON.stringify({ ts: new Date().toISOString(), runs, maxTokens, results }, null, 2)}\n`);
+  console.log(`[cashclaw-metal] bench artifact: ${out}`);
 }
 
 async function cmdUi(cfg) {
@@ -1119,24 +1454,32 @@ Usage: cashclaw-metal <command> [options]
 
 Commands:
   doctor [--json]     Hardware, binaries, model, D1 state, ports, attach detection
-  setup               Provision state dirs, Spotlight guards, API key
+  setup               Provision state dirs, Spotlight guards, API key, install kit, launchd agent
   start [--backend-only] [--restart]
-  stop                Stop ticker/app/gateway; :8090 only if CashClaw booted it
+  stop                Stop launchd agent + ticker/app/gateway; :8090 only if CashClaw booted it
   restart             stop + start
-  status [--json]     Live gateway/backend/app/ticker/D1 health
+  status [--json]     Live gateway/backend/app/ticker/D1/launchd health
   hud                 Write state/hud-status.txt and print it
   d1 migrate|preflight|status
   gate                npm run quality:gate
-  bench               (Phase 3) TTFT/decode benchmark
+  bench [--runs=N] [--max-tokens=N]
+                      TTFT + decode tok/s benchmark through gateway :8093
+  supervise           (launchd) keep backend/gateway/app/ticker alive; do not run by hand
   ui                  Open the local app on :8787`);
 }
 
 async function main() {
   const [, , cmd, ...rest] = process.argv;
+  const optVal = (name) => {
+    const hit = rest.find((a) => a.startsWith(`--${name}=`));
+    return hit ? Number(hit.split('=')[1]) : undefined;
+  };
   const opts = {
     json: rest.includes('--json'),
     backendOnly: rest.includes('--backend-only'),
     restart: rest.includes('--restart'),
+    runs: optVal('runs'),
+    maxTokens: optVal('max-tokens'),
   };
   const cfg = resolveConfig();
 
@@ -1171,7 +1514,10 @@ async function main() {
       cmdGate(cfg);
       break;
     case 'bench':
-      cmdBench();
+      await cmdBench(cfg, opts);
+      break;
+    case 'supervise':
+      await cmdSupervise(cfg);
       break;
     case 'ui':
       await cmdUi(cfg);
