@@ -43,6 +43,14 @@ npx wrangler d1 export cashclaw-db-staging --env staging --remote \
 npx wrangler d1 time-travel info cashclaw-db
 npx wrangler d1 export cashclaw-db --remote \
   --output backups/d1-$(date -u +%Y%m%dT%H%M%SZ)/cashclaw-db-prod-pre-0017.sql
+
+# 4. Fail-closed lineage & schema-drift preflight on the exported production snapshot.
+#    0018 copies bots via an explicit column list, so any drifted/legacy extra column
+#    on the live bots table would be silently dropped by the rebuild. The preflight
+#    rejects drifted schemas (exit code 2 = BLOCK_*); only exit code 0 (SAFE_SUPPORTED_LINEAGE)
+#    may proceed. Import the export into a local SQLite file first:
+#      sqlite3 backups/d1-<ts>/cashclaw-db-prod-preflight.sqlite < backups/d1-<ts>/cashclaw-db-prod-pre-0017.sql
+#      node scripts/d1-schema-diff.mjs preflight backups/d1-<ts>/cashclaw-db-prod-preflight.sqlite
 ```
 
 > **Note / Lưu ý:** Never commit `backups/` SQL dumps containing user records or encrypted credentials to git.
@@ -76,15 +84,19 @@ Because `0018_add_h3_maker_strategy.sql` rebuilds `bots`, schedule a brief quiet
 # 1. Confirm pending migrations on production (must list ONLY 0017, 0018, 0019)
 npx wrangler d1 migrations list cashclaw-db --remote
 
-# 2. Apply migrations 0017..0019 on production D1 BEFORE deploying new Worker bundle
+# 2. Fail-closed lineage preflight on the fresh production backup snapshot (Section 2 step 4).
+#    MANDATORY: do not apply unless the preflight exits 0.
+node scripts/d1-schema-diff.mjs preflight backups/d1-<ts>/cashclaw-db-prod-preflight.sqlite
+
+# 3. Apply migrations 0017..0019 on production D1 BEFORE deploying new Worker bundle
 npx wrangler d1 migrations apply cashclaw-db --remote
 
-# 3. Verify idempotency
+# 4. Verify idempotency
 npx wrangler d1 migrations apply cashclaw-db --remote
 
-# 4. Execute post-migration verification queries (Section 5) against cashclaw-db --remote
+# 5. Execute post-migration verification queries (Section 5) against cashclaw-db --remote
 
-# 5. Build & deploy Cloudflare Worker bundle wired to 0017..0019 schema
+# 6. Build & deploy Cloudflare Worker bundle wired to 0017..0019 schema
 npm run deploy
 ```
 
