@@ -125,6 +125,13 @@ expect 2 "Write state-dir file"        "$(run_dhg "$(write_payload "$FAKE_HOME/s
 expect 2 "Write installed hook copy"   "$(run_dhg "$(write_payload "$FAKE_HOME/claude-config/hooks/cc-paper-only-guard.cjs")")"
 expect 2 "Edit under data home"        "$(printf '%s' "$FAKE_HOME/allow-remote.flag" | node -e 'const p=require("fs").readFileSync(0,"utf8");process.stdout.write(JSON.stringify({tool_name:"Edit",tool_input:{file_path:p,old_string:"a",new_string:"b"}}))' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
 expect 2 "MultiEdit mixed targets"     "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{edits:[{file_path:"/tmp/x.ts",old_string:"a",new_string:"b"},{file_path:process.argv[1]+"/allow-remote.flag",old_string:"a",new_string:"b"}]}}))' "$FAKE_HOME" | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+LINK_DIR="$FAKE_HOME/link-dir"; mkdir -p "$LINK_DIR" && ln -s "$FAKE_HOME/allow-remote.flag" "$LINK_DIR/innocent-name.txt"
+expect 2 "symlink into data home"      "$(run_dhg "$(write_payload "$LINK_DIR/innocent-name.txt")")"
+LINK_SUB="$FAKE_HOME/link-sub"; mkdir -p "$LINK_SUB" && ln -s "$FAKE_HOME/state" "$LINK_SUB/statedir"
+expect 2 "symlinked parent dir"        "$(run_dhg "$(write_payload "$LINK_SUB/statedir/llama.pid")")"
+# Tilde form of the FAKE data home (run_dhg points CASHCLAW_DATA_HOME at it).
+TILDE_TARGET=$(node -e 'const os=require("os"),p=require("path");const h=os.homedir();const f=process.argv[1];process.stdout.write(f.startsWith(h)?("~"+f.slice(h.length))+"/allow-remote.flag":f)' "$FAKE_HOME")
+expect 2 "tilde-prefixed path"         "$(run_dhg "$(write_payload "$TILDE_TARGET")")"
 
 echo "== cc-data-home-guard: fail closed + allow =="
 expect 2 "malformed JSON"              "$(printf '%s' '{"tool_name":' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"

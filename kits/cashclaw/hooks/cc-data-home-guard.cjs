@@ -35,15 +35,51 @@ function dataHome() {
   );
 }
 
+// Filesystem-aware resolution — lexical path.resolve alone is bypassable
+// via symlinks (`/tmp/link -> <data-home>/allow-remote.flag`) and a literal
+// leading `~`. Expand `~`, then realpath through the deepest EXISTING
+// ancestor of the path and re-append the non-existent tail. Returns null
+// only when nothing on the path can be resolved (caller fails closed).
+function expandHome(p) {
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function realpathDeep(p) {
+  let cur = path.resolve(expandHome(p));
+  const tail = [];
+  for (;;) {
+    try {
+      const resolved = fs.realpathSync(cur);
+      return tail.length ? path.join(resolved, ...tail.reverse()) : resolved;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return null; // cannot resolve at all — fail closed
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function protectedRoots() {
-  const roots = [path.resolve(dataHome())];
+  const raw = [dataHome()];
   const stateDir = process.env.CASHCLAW_STATE_DIR;
-  if (stateDir) roots.push(path.resolve(stateDir));
+  if (stateDir) raw.push(stateDir);
+  const roots = [];
+  for (const r of raw) {
+    const resolved = realpathDeep(r);
+    if (resolved) roots.push(resolved);
+    // An unresolvable protected root is itself suspicious; keep the lexical
+    // form so the comparison still applies rather than silently dropping it.
+    else roots.push(path.resolve(expandHome(r)));
+  }
   return roots;
 }
 
 // True when `target` is the root itself or lives under it (segment-aware, so
-// `/foo/cashclaw-metal-evil` does NOT match `/foo/cashclaw-metal`).
+// `/foo/cashclaw-metal-evil` does NOT match `/foo/cashclaw-metal`). Both
+// arguments must already be realpath-resolved.
 function underRoot(target, root) {
   const rel = path.relative(root, target);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -93,23 +129,30 @@ function main() {
     targets = [filePath];
   }
   const roots = protectedRoots();
-  const hit = targets
-    .map((t) => ({ t, root: roots.find((root) => underRoot(path.resolve(t), root)) }))
-    .find((x) => x.root);
-  if (!hit) process.exit(0);
-  const filePath = hit.t;
-
-  process.stderr.write(
-    '[cashclaw data-home-guard] BLOCKED:\n' +
-      `  - ${target} is under the CashClaw data home (${hit}). ` +
-      'Files there are runtime state and the founder-only remote escape hatch ' +
-      '(allow-remote.flag) or installed kit copies — agents must never create or ' +
-      'edit them with Write/Edit. Use the repo source (kits/cashclaw/**) and the ' +
-      '`cashclaw-metal` CLI; the escape hatch is founder-only and set OUTSIDE ' +
-      'agent sessions.\n' +
-      `Command: ${filePath.slice(0, 300)}\n`,
-  );
-  process.exit(2);
+  for (const t of targets) {
+    const resolved = realpathDeep(t);
+    if (resolved === null) {
+      process.stderr.write(
+        `[cashclaw data-home-guard] BLOCKED: cannot resolve ${t} through the filesystem (fail closed).\n`,
+      );
+      process.exit(2);
+    }
+    if (roots.some((root) => underRoot(resolved, root))) {
+      const filePath = t;
+      process.stderr.write(
+        '[cashclaw data-home-guard] BLOCKED:\n' +
+          `  - ${resolved} (target: ${t}) is under the CashClaw data home. ` +
+          'Files there are runtime state and the founder-only remote escape hatch ' +
+          '(allow-remote.flag) or installed kit copies — agents must never create or ' +
+          'edit them with Write/Edit. Use the repo source (kits/cashclaw/**) and the ' +
+          '`cashclaw-metal` CLI; the escape hatch is founder-only and set OUTSIDE ' +
+          'agent sessions.\n' +
+          `Command: ${filePath.slice(0, 300)}\n`,
+      );
+      process.exit(2);
+    }
+  }
+  process.exit(0);
 }
 
 try {
