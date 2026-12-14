@@ -900,8 +900,15 @@ async function killAppProcessTree(cfg) {
   // Identity-scoped orphan sweep: reap any remaining opennextjs-cloudflare / wrangler / workerd / esbuild
   // belonging specifically to THIS repoRoot (anchored so sibling dirs like repoRoot-v2 are untouched).
   const repoEscaped = cfg.repoRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const orphans =
-    listProcsByRegex(new RegExp(`${repoEscaped}(?:/|\\s|$).*(opennextjs-cloudflare|wrangler|workerd|@esbuild)`, 'i')) || [];
+  const orphans = (
+    listProcsByRegex(new RegExp(`${repoEscaped}(?:/|\\s|$).*(opennextjs-cloudflare|wrangler|workerd|@esbuild)`, 'i')) ||
+    []
+  ).filter(
+    (p) =>
+      p.pid !== process.pid &&
+      p.pid !== process.ppid &&
+      !/\b(cashclaw-metal\.mjs|pgrep|grep)\b/.test(p.command),
+  );
   for (const p of orphans) {
     try {
       process.kill(p.pid, 'SIGTERM');
