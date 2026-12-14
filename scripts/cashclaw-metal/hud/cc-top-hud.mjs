@@ -93,7 +93,7 @@ export function readD1CockpitSnapshot(sqlitePath, { botLimit = 5, posLimit = 5 }
       totalBots = Number(c?.tot ?? 0);
       activeBots = Number(c?.act ?? 0);
       bots = db
-        .prepare('SELECT id, name, strategy, pair, status, capital_allocated, total_pnl, total_trades FROM bots ORDER BY updated_at DESC LIMIT ?')
+        .prepare("SELECT id, name, strategy, pair, status, capital_allocated, total_pnl, max_drawdown, total_trades FROM bots WHERE LOWER(status) IN ('paper_test','running','active') ORDER BY updated_at DESC LIMIT ?")
         .all(botLimit);
     }
     let positions = [];
@@ -108,9 +108,12 @@ export function readD1CockpitSnapshot(sqlitePath, { botLimit = 5, posLimit = 5 }
     let totalTrades = 0;
     let realizedPnl = 0;
     if (tables.has('trades')) {
-      const tRow = db.prepare('SELECT COUNT(*) AS c, COALESCE(SUM(pnl), 0) AS pnl FROM trades').get();
+      const tRow = db.prepare('SELECT COUNT(*) AS c FROM trades').get();
       totalTrades = Number(tRow?.c ?? 0);
-      realizedPnl = Number(tRow?.pnl ?? 0);
+    }
+    if (tables.has('bots')) {
+      const pRow = db.prepare("SELECT COALESCE(SUM(total_pnl), 0) AS pnl FROM bots WHERE LOWER(status) IN ('paper_test','running','active')").get();
+      realizedPnl = Number(pRow?.pnl ?? 0);
     }
     let openCircuitBreakers = 0;
     if (tables.has('circuit_breaker_state')) {
@@ -171,6 +174,7 @@ export function renderCashClawTopHud({
   rows = process.stdout.rows || 30,
   appEnabled = false,
   regimeInfo = null,
+  binhPhap = null,
 } = {}) {
   const width = Math.max(84, Math.min(128, Number(columns) || 108));
   const inner = width - 4;
@@ -189,6 +193,14 @@ export function renderCashClawTopHud({
     : `${RED}STOPPED${RESET}`;
   const modeBadge = appEnabled ? `${YELLOW}WEB+TERM${RESET}` : `${CYAN}TERMINAL-ONLY${RESET}`;
   const gwBadge = g.up ? `${GREEN}GW:${g.port ?? 8093}${RESET}` : `${RED}GW:DOWN${RESET}`;
+  const posture = cleanText(binhPhap?.posture || hb.posture || 'CHINH_CHIEN', 'CHINH_CHIEN').toUpperCase();
+  const postureBadge = posture === 'AN_BINH'
+    ? `${RED}${posture}${RESET}`
+    : posture === 'PHONG_NGU'
+      ? `${YELLOW}${posture}${RESET}`
+      : posture === 'TONG_CONG'
+        ? `${GREEN}${posture}${RESET}`
+        : `${CYAN}${posture}${RESET}`;
   const regName = cleanText(regimeInfo?.regime || hb.regime || 'ranging', 'ranging').toUpperCase();
   const regConfNum = Number(regimeInfo?.confidence);
   const regConf = regimeInfo?.confidence != null && Number.isFinite(regConfNum) ? `(${regConfNum.toFixed(2)})` : '';
@@ -199,21 +211,24 @@ export function renderCashClawTopHud({
       : `${CYAN}REG:${regName}${regConf}${RESET}`;
 
   const snap = d1Snap || { ok: false, bots: [], positions: [], activeBots: 0, totalBots: 0, openPositions: 0, totalTrades: 0, realizedPnl: 0, openCircuitBreakers: 0, leases: 0 };
-  const cbBadge = snap.openCircuitBreakers > 0 ? `${RED}CB:TRIP(${snap.openCircuitBreakers})${RESET}` : `${GREEN}CB:OK${RESET}`;
+  const cbBadge = snap.openCircuitBreakers > 0 || binhPhap?.killSwitchTriggered ? `${RED}CB:TRIP${RESET}` : `${GREEN}CB:OK${RESET}`;
+  const mtmUsd = Number(binhPhap?.openMtmUsd ?? 0);
+  const mtmDdPct = Number(binhPhap?.mtmDdPct ?? 0);
   const llmTag = b.mode === 'attached'
     ? `${GREEN}ATTACHED${RESET} :${b.port ?? 8090} (PID ${b.pid ?? '-'}, RSS ${Number(b.rssGb ?? 0).toFixed(1)}G)`
     : b.mode === 'booted'
       ? `${CYAN}OWN${RESET} :${b.port ?? 8090} (PID ${b.pid ?? '-'})`
       : `${RED}DOWN${RESET}`;
   const launchdTag = status?.launchd?.loaded ? `${GREEN}loaded${RESET}` : `${DIM}manual${RESET}`;
+  const bpMap = new Map((binhPhap?.bots || []).map((x) => [x.id, x]));
 
   const out = [];
   out.push(hline('='));
-  out.push(row(` ${BOLD}CASHCLAW DESK${RESET} | DAEMON: ${tickerBadge} | ${modeBadge} | ${gwBadge} | ${regBadge}`));
+  out.push(row(` ${BOLD}CASHCLAW DESK${RESET} | ${postureBadge} | DAEMON: ${tickerBadge} | ${modeBadge} | ${gwBadge} | ${regBadge}`));
   out.push(hline('-'));
   out.push(
     row(
-      `Bots ${BOLD}${snap.activeBots}/${snap.totalBots}${RESET} | OpenPos ${CYAN}${snap.openPositions}${RESET} | Trades ${snap.totalTrades} | Realized ${colorPnl(snap.realizedPnl)} | D1 ${d1.ok ? `${GREEN}OK${RESET}` : `${RED}NO${RESET}`}(${d1.tables ?? 0}t/${snap.leases}L) | ${cbBadge}`,
+      `Bots ${BOLD}${snap.activeBots}/${snap.totalBots}${RESET} | OpenPos ${CYAN}${snap.openPositions}${RESET} | MTM ${colorPnl(mtmUsd)} | MaxDD ${mtmDdPct >= 5 ? RED : CYAN}${mtmDdPct.toFixed(2)}%${RESET} | Realized ${colorPnl(snap.realizedPnl)} | ${cbBadge}`,
     ),
   );
   out.push(
@@ -223,18 +238,23 @@ export function renderCashClawTopHud({
   );
   out.push(hline('-'));
 
-  // Active Bots table
-  out.push(row(`${DIM}${'ACTIVE BOTS'.padEnd(24)} ${'STRATEGY'.padEnd(18)} ${'PAIR'.padEnd(12)} ${'STATUS'.padEnd(9)} ${'ALLOC'.padStart(8)} ${'PNL'.padStart(9)} ${'TRADES'.padStart(6)}${RESET}`));
+  // Active Bots table (with Binh Phap Terrain + 5-Spy)
+  out.push(row(`${DIM}${'ACTIVE BOTS'.padEnd(20)} ${'PAIR'.padEnd(10)} ${'TERRAIN'.padEnd(10)} ${'SPY'.padEnd(5)} ${'STATUS'.padEnd(7)} ${'ALLOC'.padStart(7)} ${'PNL'.padStart(9)} ${'DD%'.padStart(6)} ${'TRD'.padStart(4)}${RESET}`));
   if (snap.bots.length === 0) {
     out.push(row(`${DIM}(no active bots registered in local D1 yet)${RESET}`));
   } else {
     for (const bot of snap.bots) {
       const st = String(bot.status || 'idle').toUpperCase();
       const dispSt = st === 'PAPER_TEST' ? 'PAPER' : st;
-      const stCol = st === 'PAPER_TEST' || st === 'RUNNING' || st === 'ACTIVE' ? `${GREEN}${dispSt.padEnd(9)}${RESET}` : `${DIM}${dispSt.padEnd(9)}${RESET}`;
+      const stCol = st === 'PAPER_TEST' || st === 'RUNNING' || st === 'ACTIVE' ? `${GREEN}${dispSt.padEnd(7)}${RESET}` : `${DIM}${dispSt.padEnd(7)}${RESET}`;
+      const bp = bpMap.get(bot.id);
+      const ter = cleanText(bp?.terrain, 'WAIT').slice(0, 10);
+      const terCol = ter === 'TUYET_DIA' ? `${RED}${ter.padEnd(10)}${RESET}` : ter === 'TRANH_DIA' || ter === 'THONG_DIA' ? `${GREEN}${ter.padEnd(10)}${RESET}` : `${DIM}${ter.padEnd(10)}${RESET}`;
+      const spy = cleanText(bp?.spies, '-').padEnd(5);
+      const ddStr = `${Number(bot.max_drawdown ?? 0).toFixed(1)}%`.padStart(6);
       out.push(
         row(
-          `${cleanText(bot.name, bot.id).slice(0, 24).padEnd(24)} ${cleanText(bot.strategy, '-').slice(0, 18).padEnd(18)} ${cleanText(bot.pair, '-').slice(0, 12).padEnd(12)} ${stCol} ${`$${Number(bot.capital_allocated ?? 0).toFixed(0)}`.padStart(8)} ${padRight(colorPnl(bot.total_pnl), 9)} ${String(bot.total_trades ?? 0).padStart(6)}`,
+          `${cleanText(bot.name, bot.id).slice(0, 20).padEnd(20)} ${cleanText(bot.pair, '-').slice(0, 10).padEnd(10)} ${terCol} ${spy} ${stCol} ${`$${Number(bot.capital_allocated ?? 0).toFixed(0)}`.padStart(7)} ${padRight(colorPnl(bot.total_pnl), 9)} ${ddStr} ${String(bot.total_trades ?? 0).padStart(4)}`,
         ),
       );
     }

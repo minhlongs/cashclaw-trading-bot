@@ -1483,6 +1483,12 @@ async function renderHudFrame(cfg, { filter = 'ALL' } = {}) {
   } catch {
     regimeInfo = null;
   }
+  let binhPhap = null;
+  try {
+    binhPhap = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'binh-phap-telemetry.json'), 'utf8'));
+  } catch {
+    binhPhap = null;
+  }
   return renderCashClawTopHud({
     status: s,
     d1Snap,
@@ -1490,6 +1496,7 @@ async function renderHudFrame(cfg, { filter = 'ALL' } = {}) {
     filter,
     appEnabled: isAppPlaneEnabled(),
     regimeInfo,
+    binhPhap,
   });
 }
 
@@ -2007,7 +2014,9 @@ Commands:
   status [--json]     Live gateway/backend/app/ticker/D1/launchd health
   hud [--watch]       Bloomberg Terminal Cockpit (or one-shot snapshot + state/hud-status.txt)
   seed-bots [--profile=A|B]
-                      Idempotently seed local D1 paper bots (Profile A or B, 100% Paper Mode)
+                      Idempotently seed local D1 Binh Pháp paper bots (Profile A or B, 100% Paper Mode)
+  backtest-oos [--symbol=BTCUSDT] [--json]
+                      Walk-Forward Out-of-Sample Backtest (2022–2026) with VIP-0 fees & slippage
   d1 migrate|preflight|status
   gate                npm run quality:gate
   bench [--runs=N] [--max-tokens=N]
@@ -2043,6 +2052,15 @@ async function main() {
       const sqlite = findD1Sqlite(cfg);
       const res = seedPaperBots(sqlite, opts.profile);
       console.log(JSON.stringify(res, null, 2));
+      break;
+    }
+    case 'backtest-oos': {
+      const res = spawnSync(
+        process.execPath,
+        ['--no-warnings', path.join(SCRIPT_DIR, 'backtest-oos.mjs'), ...rest],
+        { cwd: cfg.repoRoot, stdio: 'inherit' },
+      );
+      process.exitCode = res.status ?? 1;
       break;
     }
     case 'doctor':

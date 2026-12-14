@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 /**
- * seed-paper-bots.mjs — Idempotent local Miniflare D1 Paper Bot seeder (ADR-001, $0 real money).
+ * seed-paper-bots.mjs — Idempotent local Miniflare D1 Binh Pháp Paper Bot seeder (ADR-001, $0 real money).
  *
- * Profiles for 2-machine A/B paper comparison:
- *   - Profile A (Node 1): h3_maker (SOL/USDT, binance) + mean_reversion (BTC/USDT, binance)
- *   - Profile B (Node 2): grid (ETH/USDT, okx) + volatility_dca (BTC/USDT, okx)
+ * Profiles for 2-machine A/B paper comparison (100% Binh Pháp Kỳ–Chính):
+ *   - Profile A (Node 1, Binance Paper):
+ *       Chính Binh: 2-Leg Delta-Neutral Funding Carry (SOL/USDT, hurdle >= 15%/yr)
+ *       Kỳ Binh:    4H Volatility-Targeted Donchian Breakout + ATR SL (BTC/USDT)
+ *   - Profile B (Node 2 THONG, OKX Paper):
+ *       Chính Binh: 2-Leg Delta-Neutral Funding Carry (ETH/USDT, hurdle >= 15%/yr)
+ *       Kỳ Binh:    4H Volatility-Targeted Donchian Breakout + ATR SL (ETH/USDT)
+ *
+ * Legacy VIP-0 fee-burning scalpers (cc-a-h3-sol, cc-a-mr-btc, cc-b-grid-eth, cc-b-dca-btc)
+ * are automatically transitioned to `stopped` when seeding Binh Pháp profiles.
  */
 
 import fs from 'node:fs';
@@ -14,45 +21,77 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 
+const LEGACY_BOT_IDS = ['cc-a-h3-sol', 'cc-a-mr-btc', 'cc-b-grid-eth', 'cc-b-dca-btc'];
+
 export const PAPER_BOT_PROFILES = Object.freeze({
   A: [
     {
-      id: 'cc-a-h3-sol',
-      name: 'H3-Maker SOL Carry',
+      id: 'cc-bp-a-chinh-sol',
+      name: 'ChinhBinh SOL 2Leg',
       strategy: 'h3_maker',
       pair: 'SOL/USDT',
       exchange: 'binance',
       capitalAllocated: 10000,
-      config: { mode: 'paper', profile: 'A', minAnnualCarryBps: 50, positionUsd: 1200, rebalanceBps: 25 },
+      config: {
+        mode: 'paper',
+        profile: 'A',
+        binhPhapRole: 'chinh_carry_2leg',
+        carryHurdleBps: 1500,
+        exitCarryBps: 300,
+        maxAllocFrac: 0.30,
+      },
     },
     {
-      id: 'cc-a-mr-btc',
-      name: 'MeanRev BTC Spot',
+      id: 'cc-bp-a-ky-btc',
+      name: 'KyBinh BTC 4H-Brk',
       strategy: 'mean_reversion',
       pair: 'BTC/USDT',
       exchange: 'binance',
       capitalAllocated: 10000,
-      config: { mode: 'paper', profile: 'A', window: 6, entryZ: 0.75, takeProfitPct: 0.0025, stopLossPct: 0.004, orderUsd: 1000 },
+      config: {
+        mode: 'paper',
+        profile: 'A',
+        binhPhapRole: 'ky_breakout_4h',
+        atrStopMult: 2.0,
+        atrTrailMult: 2.2,
+        riskPerTradePct: 0.01,
+        maxPosPct: 0.35,
+      },
     },
   ],
   B: [
     {
-      id: 'cc-b-grid-eth',
-      name: 'Grid ETH OKX',
-      strategy: 'grid',
+      id: 'cc-bp-b-chinh-eth',
+      name: 'ChinhBinh ETH 2Leg',
+      strategy: 'h3_maker',
       pair: 'ETH/USDT',
       exchange: 'okx',
       capitalAllocated: 10000,
-      config: { mode: 'paper', profile: 'B', stepPct: 0.0012, maxLevels: 5, orderUsd: 800 },
+      config: {
+        mode: 'paper',
+        profile: 'B',
+        binhPhapRole: 'chinh_carry_2leg',
+        carryHurdleBps: 1500,
+        exitCarryBps: 300,
+        maxAllocFrac: 0.30,
+      },
     },
     {
-      id: 'cc-b-dca-btc',
-      name: 'VolDCA BTC OKX',
+      id: 'cc-bp-b-ky-eth',
+      name: 'KyBinh ETH 4H-Brk',
       strategy: 'volatility_dca',
-      pair: 'BTC/USDT',
+      pair: 'ETH/USDT',
       exchange: 'okx',
       capitalAllocated: 10000,
-      config: { mode: 'paper', profile: 'B', dipPct: 0.0012, takeProfitPct: 0.0025, orderUsd: 900, maxAdds: 4 },
+      config: {
+        mode: 'paper',
+        profile: 'B',
+        binhPhapRole: 'ky_breakout_4h',
+        atrStopMult: 2.0,
+        atrTrailMult: 2.2,
+        riskPerTradePct: 0.01,
+        maxPosPct: 0.35,
+      },
     },
   ],
 });
@@ -82,36 +121,62 @@ export function seedPaperBots(sqlitePath, profile = 'A') {
   try {
     db.exec('PRAGMA busy_timeout = 3000;');
     const now = Date.now();
-    db.prepare(
-      `INSERT OR IGNORE INTO users (id, email, display_name, locale, created_at, updated_at)
-       VALUES (?, ?, ?, 'vi', ?, ?)`,
-    ).run('usr_local_paper', 'paper@cashclaw.local', 'Local Paper Desk', now, now);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(
+        `INSERT OR IGNORE INTO users (id, email, display_name, locale, created_at, updated_at)
+         VALUES (?, ?, ?, 'vi', ?, ?)`,
+      ).run('usr_local_paper', 'paper@cashclaw.local', 'Local Paper Desk', now, now);
 
-    const insertBot = db.prepare(
-      `INSERT OR IGNORE INTO bots (
-        id, user_id, name, strategy, pair, exchange, status, config_json,
-        capital_allocated, capital_used, total_pnl, win_count, loss_count,
-        max_drawdown, total_trades, started_at, created_at, updated_at
-      ) VALUES (?, 'usr_local_paper', ?, ?, ?, ?, 'paper_test', ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?)`,
-    );
+      // Retire legacy VIP-0 fee-burning scalpers cleanly (stop + flatten paper ledger rows)
+      const stopLegacy = db.prepare("UPDATE bots SET status = 'stopped', capital_used = 0, updated_at = ? WHERE id = ? AND status = 'paper_test'");
+      const clearLegacyPos = db.prepare('UPDATE paper_ledger_positions SET signed_qty_base = 0, open_notional_micro_usd = 0, open_margin_micro_usd = 0, updated_at_ms = ? WHERE bot_id = ?');
+      let retiredLegacy = 0;
+      for (const legacyId of LEGACY_BOT_IDS) {
+        const r = stopLegacy.run(now, legacyId);
+        if (Number(r.changes ?? 0) > 0) {
+          retiredLegacy += 1;
+          clearLegacyPos.run(now, legacyId);
+        }
+      }
 
-    const seeded = [];
-    for (const bot of bots) {
-      const res = insertBot.run(
-        bot.id,
-        bot.name,
-        bot.strategy,
-        bot.pair,
-        bot.exchange,
-        JSON.stringify(bot.config),
-        bot.capitalAllocated,
-        now,
-        now,
-        now,
+      const insertBot = db.prepare(
+        `INSERT OR IGNORE INTO bots (
+          id, user_id, name, strategy, pair, exchange, status, config_json,
+          capital_allocated, capital_used, total_pnl, win_count, loss_count,
+          max_drawdown, total_trades, started_at, created_at, updated_at
+        ) VALUES (?, 'usr_local_paper', ?, ?, ?, ?, 'paper_test', ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?)`,
       );
-      seeded.push({ id: bot.id, strategy: bot.strategy, pair: bot.pair, exchange: bot.exchange, inserted: Number(res.changes ?? 0) > 0 });
+
+      const seeded = [];
+      for (const bot of bots) {
+        const res = insertBot.run(
+          bot.id,
+          bot.name,
+          bot.strategy,
+          bot.pair,
+          bot.exchange,
+          JSON.stringify(bot.config),
+          bot.capitalAllocated,
+          now,
+          now,
+          now,
+        );
+        seeded.push({
+          id: bot.id,
+          role: bot.config.binhPhapRole,
+          strategy: bot.strategy,
+          pair: bot.pair,
+          exchange: bot.exchange,
+          inserted: Number(res.changes ?? 0) > 0,
+        });
+      }
+      db.exec('COMMIT');
+      return { profile: key, sqlitePath, retiredLegacy, seeded };
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
     }
-    return { profile: key, sqlitePath, seeded };
   } finally {
     db.close();
   }
