@@ -14,6 +14,7 @@ import { parseRegimeJson, recordPaperExecution, computePositionMtmUsd } from './
 import { computeCexWarPosture, computeHonestFillPrice, getVip0Fees, getNextFundingSettlementMs, AN_BINH_COOLDOWN_MS } from './binh-phap/cex-war-posture.mjs';
 import { classifyCexTerrain, evaluateCexFiveSpies } from './binh-phap/cex-terrain-spies.mjs';
 import { evaluateChinhCarry2Leg, evaluateKyPerp2Way4h } from './binh-phap/cex-ky-chinh-strategies.mjs';
+import { buildVolTargetedPortfolio, runCrossExchangePerpArb, runKyMakerChaseBacktest } from './backtest-v3-breadth.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -211,7 +212,7 @@ test('seedPaperBots seeds Binh Phap Profile A/B idempotently, retires legacy sca
     const firstA = seedPaperBots(dbPath, 'A');
     assert.equal(firstA.profile, 'A');
     assert.equal(firstA.retiredLegacy, 1);
-    assert.equal(firstA.seeded.length, 2);
+    assert.equal(firstA.seeded.length, 6);
     assert.equal(firstA.seeded.every((s) => s.inserted), true);
 
     const secondA = seedPaperBots(dbPath, 'A');
@@ -219,13 +220,53 @@ test('seedPaperBots seeds Binh Phap Profile A/B idempotently, retires legacy sca
 
     const snap = readD1CockpitSnapshot(dbPath);
     assert.equal(snap.ok, true);
-    assert.equal(snap.activeBots, 2);
+    assert.equal(snap.activeBots, 6);
     assert.equal(snap.openPositions, 0);
 
     const firstB = seedPaperBots(dbPath, 'B');
     assert.equal(firstB.profile, 'B');
-    assert.equal(firstB.seeded.length, 2);
+    assert.equal(firstB.seeded.length, 6);
     assert.throws(() => seedPaperBots(dbPath, 'Z'), /Unknown paper bot profile/);
+
+    // Verify v3 dynamic-entry timestamped portfolio (late-listed coin must NOT truncate older history)
+    const baseTs = Date.UTC(2022, 0, 1);
+    const longCurve = Array.from({ length: 300 }, (_, idx) => ({ ts: baseTs + idx * 14_400_000, eq: 10_000 * (1 + idx * 0.0005) }));
+    const lateCurve = Array.from({ length: 220 }, (_, idx) => ({ ts: baseTs + (idx + 80) * 14_400_000, eq: 10_000 * (1 + idx * 0.0003) }));
+    const vt = buildVolTargetedPortfolio([longCurve, lateCurve], { name: 'test-vt', targetVolAnnual: 0.10, maxLeverage: 2.0 });
+    assert.equal(vt.bars, 300); // Zero truncation of the 80 earlier bars
+    assert.ok(vt.netRetPct > 0);
+    assert.ok(vt.inMktPct > 90);
+
+    // Verify v3 Cross-Exchange Perp-Perp Arb ignores 4H off-boundary collisions, closes open pos at end, and computes excessSharpe
+    const H8 = 28_800_000;
+    const crossArb = runCrossExchangePerpArb({
+      binanceFunding: [
+        { fundingTime: H8 * 1, fundingRate: 0.0015 },
+        { fundingTime: H8 * 1 + 14_400_000, fundingRate: 0.0050 }, // 4H off-boundary must be ignored
+        { fundingTime: H8 * 2, fundingRate: 0.0015 },
+        { fundingTime: H8 * 3, fundingRate: 0.0015 },
+        { fundingTime: H8 * 4, fundingRate: 0.0015 }, // stays open -> closed at end
+      ],
+      okxFunding: [
+        { fundingTime: H8 * 1, fundingRate: 0.0001 },
+        { fundingTime: H8 * 2, fundingRate: 0.0001 },
+        { fundingTime: H8 * 3, fundingRate: 0.0001 },
+        { fundingTime: H8 * 4, fundingRate: 0.0001 },
+      ],
+    });
+    assert.equal(crossArb.periods8h, 2);
+    assert.equal(crossArb.trades, 1);
+    assert.ok(crossArb.feesUsd > 0);
+    assert.ok(Number.isFinite(crossArb.excessSharpe));
+
+    // Verify runKyMakerChaseBacktest runs cleanly on synthetic candles and returns timestampedCurve
+    const synthPerp = Array.from({ length: 270 }, (_, idx) => {
+      const c = 100 + (idx > 255 ? (idx - 255) * 2.5 : Math.sin(idx / 5));
+      return { openTime: baseTs + idx * 14_400_000, open: c - 0.2, high: c + 0.5, low: c - 0.5, close: c, volume: 1000 };
+    });
+    const km = runKyMakerChaseBacktest({ perpCandles: synthPerp, fundingEvents: [] });
+    assert.equal(km.timestampedCurve.length, 20);
+    assert.ok(Number.isFinite(km.summary.netSharpe));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

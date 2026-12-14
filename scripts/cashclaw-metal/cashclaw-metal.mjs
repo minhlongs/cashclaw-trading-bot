@@ -2015,8 +2015,10 @@ Commands:
   hud [--watch]       Bloomberg Terminal Cockpit (or one-shot snapshot + state/hud-status.txt)
   seed-bots [--profile=A|B]
                       Idempotently seed local D1 Binh Pháp paper bots (Profile A or B, 100% Paper Mode)
-  backtest-oos [--symbol=BTCUSDT] [--json]
+  backtest-oos [--symbols=BTCUSDT,ETHUSDT,SOLUSDT] [--json]
                       Walk-Forward Out-of-Sample Backtest (2022–2026) with VIP-0 fees & slippage
+  backtest-v3 [--json]
+                      12-Coin Breadth + Honest Maker Limit-Chase + Vol-Targeting + Binance/OKX Perp-Perp Arb
   d1 migrate|preflight|status
   gate                npm run quality:gate
   bench [--runs=N] [--max-tokens=N]
@@ -2058,6 +2060,15 @@ async function main() {
       const res = spawnSync(
         process.execPath,
         ['--no-warnings', path.join(SCRIPT_DIR, 'backtest-oos.mjs'), ...rest],
+        { cwd: cfg.repoRoot, stdio: 'inherit' },
+      );
+      process.exitCode = res.status ?? 1;
+      break;
+    }
+    case 'backtest-v3': {
+      const res = spawnSync(
+        process.execPath,
+        ['--no-warnings', path.join(SCRIPT_DIR, 'backtest-v3-breadth.mjs'), ...rest],
         { cwd: cfg.repoRoot, stdio: 'inherit' },
       );
       process.exitCode = res.status ?? 1;

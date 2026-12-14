@@ -2,13 +2,13 @@
 /**
  * seed-paper-bots.mjs — Idempotent local Miniflare D1 Binh Pháp Paper Bot seeder (ADR-001, $0 real money).
  *
- * Profiles for 2-machine A/B paper comparison (100% Binh Pháp Kỳ–Chính):
- *   - Profile A (Node 1, Binance Paper):
- *       Chính Binh: 2-Leg Delta-Neutral Funding Carry (SOL/USDT, hurdle >= 15%/yr)
- *       Kỳ Binh:    4H Volatility-Targeted Donchian Breakout + ATR SL (BTC/USDT)
- *   - Profile B (Node 2 THONG, OKX Paper):
- *       Chính Binh: 2-Leg Delta-Neutral Funding Carry (ETH/USDT, hurdle >= 15%/yr)
- *       Kỳ Binh:    4H Volatility-Targeted Donchian Breakout + ATR SL (ETH/USDT)
+ * Profiles for 2-machine A/B paper comparison (12-Coin Distributed Binh Pháp Kỳ–Chính):
+ *   - Profile A (Node 1, Binance Paper — 6 bots):
+ *       Chính Binh: SOL 2-Leg Carry (>= 15%/yr)
+ *       Kỳ Binh 4H Perp 2-Way: BTC, DOGE, SUI, BNB, LINK
+ *   - Profile B (Node 2 THONG, OKX Paper — 6 bots):
+ *       Chính Binh: ETH 2-Leg Carry (>= 15%/yr)
+ *       Kỳ Binh 4H Perp 2-Way: ETH, XRP, AVAX, NEAR, ADA
  *
  * Legacy VIP-0 fee-burning scalpers (cc-a-h3-sol, cc-a-mr-btc, cc-b-grid-eth, cc-b-dca-btc)
  * are automatically transitioned to `stopped` when seeding Binh Pháp profiles.
@@ -32,14 +32,7 @@ export const PAPER_BOT_PROFILES = Object.freeze({
       pair: 'SOL/USDT',
       exchange: 'binance',
       capitalAllocated: 10000,
-      config: {
-        mode: 'paper',
-        profile: 'A',
-        binhPhapRole: 'chinh_carry_2leg',
-        carryHurdleBps: 1500,
-        exitCarryBps: 300,
-        maxAllocFrac: 0.30,
-      },
+      config: { mode: 'paper', profile: 'A', binhPhapRole: 'chinh_carry_2leg', carryHurdleBps: 1500, exitCarryBps: 300, maxAllocFrac: 0.30 },
     },
     {
       id: 'cc-bp-a-ky-btc',
@@ -48,15 +41,43 @@ export const PAPER_BOT_PROFILES = Object.freeze({
       pair: 'BTC/USDT',
       exchange: 'binance',
       capitalAllocated: 10000,
-      config: {
-        mode: 'paper',
-        profile: 'A',
-        binhPhapRole: 'ky_perp_2way_4h',
-        atrStopMult: 2.6,
-        atrTrailMult: 2.8,
-        riskPerTradePct: 0.012,
-        maxPosPct: 0.50,
-      },
+      config: { mode: 'paper', profile: 'A', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-a-ky-doge',
+      name: 'KyBinh DOGE Perp2W',
+      strategy: 'mean_reversion',
+      pair: 'DOGE/USDT',
+      exchange: 'binance',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'A', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-a-ky-sui',
+      name: 'KyBinh SUI Perp2W',
+      strategy: 'mean_reversion',
+      pair: 'SUI/USDT',
+      exchange: 'binance',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'A', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-a-ky-bnb',
+      name: 'KyBinh BNB Perp2W',
+      strategy: 'mean_reversion',
+      pair: 'BNB/USDT',
+      exchange: 'binance',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'A', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-a-ky-link',
+      name: 'KyBinh LINK Perp2W',
+      strategy: 'mean_reversion',
+      pair: 'LINK/USDT',
+      exchange: 'binance',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'A', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
     },
   ],
   B: [
@@ -67,14 +88,7 @@ export const PAPER_BOT_PROFILES = Object.freeze({
       pair: 'ETH/USDT',
       exchange: 'okx',
       capitalAllocated: 10000,
-      config: {
-        mode: 'paper',
-        profile: 'B',
-        binhPhapRole: 'chinh_carry_2leg',
-        carryHurdleBps: 1500,
-        exitCarryBps: 300,
-        maxAllocFrac: 0.30,
-      },
+      config: { mode: 'paper', profile: 'B', binhPhapRole: 'chinh_carry_2leg', carryHurdleBps: 1500, exitCarryBps: 300, maxAllocFrac: 0.30 },
     },
     {
       id: 'cc-bp-b-ky-eth',
@@ -83,15 +97,43 @@ export const PAPER_BOT_PROFILES = Object.freeze({
       pair: 'ETH/USDT',
       exchange: 'okx',
       capitalAllocated: 10000,
-      config: {
-        mode: 'paper',
-        profile: 'B',
-        binhPhapRole: 'ky_perp_2way_4h',
-        atrStopMult: 2.6,
-        atrTrailMult: 2.8,
-        riskPerTradePct: 0.012,
-        maxPosPct: 0.50,
-      },
+      config: { mode: 'paper', profile: 'B', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-b-ky-xrp',
+      name: 'KyBinh XRP Perp2W',
+      strategy: 'volatility_dca',
+      pair: 'XRP/USDT',
+      exchange: 'okx',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'B', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-b-ky-avax',
+      name: 'KyBinh AVAX Perp2W',
+      strategy: 'volatility_dca',
+      pair: 'AVAX/USDT',
+      exchange: 'okx',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'B', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-b-ky-near',
+      name: 'KyBinh NEAR Perp2W',
+      strategy: 'volatility_dca',
+      pair: 'NEAR/USDT',
+      exchange: 'okx',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'B', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
+    },
+    {
+      id: 'cc-bp-b-ky-ada',
+      name: 'KyBinh ADA Perp2W',
+      strategy: 'volatility_dca',
+      pair: 'ADA/USDT',
+      exchange: 'okx',
+      capitalAllocated: 10000,
+      config: { mode: 'paper', profile: 'B', binhPhapRole: 'ky_perp_2way_4h', atrStopMult: 2.6, atrTrailMult: 2.8, riskPerTradePct: 0.012, maxPosPct: 0.50 },
     },
   ],
 });

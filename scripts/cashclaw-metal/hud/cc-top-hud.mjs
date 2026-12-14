@@ -64,7 +64,7 @@ const colorPnl = (n) => {
   return `${DIM}$0.00${RESET}`;
 };
 
-export function readD1CockpitSnapshot(sqlitePath, { botLimit = 5, posLimit = 5 } = {}) {
+export function readD1CockpitSnapshot(sqlitePath, { botLimit = 8, posLimit = 8 } = {}) {
   const empty = {
     ok: false,
     bots: [],
