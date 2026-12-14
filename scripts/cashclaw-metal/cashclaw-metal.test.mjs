@@ -8,7 +8,10 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { computeMetalServerPlan } from './hardware-profile.mjs';
 import { createMetalGatewayServer } from './metal-gateway.mjs';
-import { renderCashClawTopHud } from './hud/cc-top-hud.mjs';
+import { renderCashClawTopHud, readD1CockpitSnapshot } from './hud/cc-top-hud.mjs';
+import { seedPaperBots } from './seed-paper-bots.mjs';
+import { evaluateBotSignal, parseRegimeJson, recordPaperExecution } from './paper-bot-daemon.mjs';
+import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATUSLINE = path.join(__dirname, 'hud', 'cc-statusline.sh');
@@ -173,4 +176,178 @@ test('cashclaw-metal defaults to Terminal-Only (0 local :8787 web server unless 
   assert.match(frame, /PAPER LEDGER POSITIONS/);
   assert.match(frame, /LIVE CRON \/ EVENT TAPE/);
   assert.doesNotMatch(frame, /app\s+DOWN/);
+});
+
+test('seedPaperBots seeds Profile A and B idempotently with status=paper_test and HUD reads them as active', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-seed-test-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, display_name TEXT, locale TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, user_id TEXT, name TEXT, strategy TEXT, pair TEXT, exchange TEXT,
+        status TEXT CHECK (status IN ('draft','paper_test','live_running','paused','error','stopped')),
+        config_json TEXT, capital_allocated REAL, capital_used REAL, total_pnl REAL,
+        win_count INTEGER, loss_count INTEGER, max_drawdown REAL, total_trades INTEGER,
+        started_at INTEGER, created_at INTEGER, updated_at INTEGER
+      );
+      CREATE TABLE paper_ledger_positions (
+        bot_id TEXT NOT NULL, symbol TEXT NOT NULL, signed_qty_base INTEGER NOT NULL,
+        open_notional_micro_usd INTEGER NOT NULL, open_margin_micro_usd INTEGER NOT NULL,
+        fencing_token INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, symbol)
+      ) STRICT;
+      CREATE TABLE trades (id TEXT PRIMARY KEY, bot_id TEXT, pnl REAL);
+    `);
+    db.close();
+
+    const firstA = seedPaperBots(dbPath, 'A');
+    assert.equal(firstA.profile, 'A');
+    assert.equal(firstA.seeded.length, 2);
+    assert.equal(firstA.seeded.every((s) => s.inserted), true);
+
+    const secondA = seedPaperBots(dbPath, 'A');
+    assert.equal(secondA.seeded.every((s) => s.inserted === false), true);
+
+    const snap = readD1CockpitSnapshot(dbPath);
+    assert.equal(snap.ok, true);
+    assert.equal(snap.totalBots, 2);
+    assert.equal(snap.activeBots, 2);
+
+    const firstB = seedPaperBots(dbPath, 'B');
+    assert.equal(firstB.profile, 'B');
+    assert.equal(firstB.seeded.length, 2);
+    assert.throws(() => seedPaperBots(dbPath, 'Z'), /Unknown paper bot profile/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('paper-bot-daemon strategies and Slow-Loop Qwen4 regime parser respect high_vol_halt', () => {
+  assert.deepEqual(
+    parseRegimeJson('```json\n{"regime":"trending","confidence":0.82,"note":"strong momentum"}\n```'),
+    { regime: 'trending', confidence: 0.82, note: 'strong momentum' },
+  );
+  assert.equal(parseRegimeJson('{"regime":"invalid_mode"}'), null);
+
+  // h3_maker enters on positive carry even during high_vol_halt (market-neutral)
+  const h3Sig = evaluateBotSignal({
+    bot: { id: 'b1', strategy: 'h3_maker' },
+    cfg: { minAnnualCarryBps: 50, positionUsd: 1000 },
+    ticker: { last: 100, annualCarryBps: 180 },
+    history: [100],
+    position: null,
+    regime: 'high_vol_halt',
+  });
+  assert.equal(h3Sig?.action, 'buy');
+  assert.equal(h3Sig?.qty, 10);
+
+  // grid blocked during high_vol_halt, allowed during ranging
+  const gridHalted = evaluateBotSignal({
+    bot: { id: 'b2', strategy: 'grid' },
+    cfg: { stepPct: 0.001, orderUsd: 800 },
+    ticker: { last: 2000, annualCarryBps: 0 },
+    history: [2000],
+    position: null,
+    regime: 'high_vol_halt',
+  });
+  assert.equal(gridHalted, null);
+
+  const gridRanging = evaluateBotSignal({
+    bot: { id: 'b2', strategy: 'grid' },
+    cfg: { stepPct: 0.001, orderUsd: 800 },
+    ticker: { last: 2000, annualCarryBps: 0 },
+    history: [2000],
+    position: null,
+    regime: 'ranging',
+  });
+  assert.equal(gridRanging?.action, 'buy');
+
+  // HUD renders REG badge + PAPER status + micro-scaled qty
+  const hud = renderCashClawTopHud({
+    status: { backend: { mode: 'attached', port: 8090, pid: 1, rssGb: 5.5 }, gateway: { up: true, port: 8093, metrics: { requestsTotal: 2 } }, ticker: { alive: true, pid: 2, heartbeat: { ticks: 3, consecutiveFailures: 0 } }, d1: { ok: true, tables: 35 } },
+    d1Snap: {
+      ok: true,
+      bots: [{ id: 'cc-a-h3-sol', name: 'H3-Maker SOL', strategy: 'h3_maker', pair: 'SOL/USDT', status: 'paper_test', capital_allocated: 10000, total_pnl: 1.25, total_trades: 2 }],
+      positions: [{ bot_id: 'cc-a-h3-sol', symbol: 'SOL/USDT', signed_qty_base: 12_500_000, open_notional_micro_usd: 1_200_000_000, open_margin_micro_usd: 1_200_000_000 }],
+      activeBots: 1,
+      totalBots: 1,
+      openPositions: 1,
+      totalTrades: 2,
+      realizedPnl: 1.25,
+      openCircuitBreakers: 0,
+      leases: 1,
+    },
+    regimeInfo: { regime: 'ranging', confidence: 0.78 },
+  });
+  assert.match(hud, /REG:RANGING\(0\.78\)/);
+  assert.match(hud, /PAPER/);
+  assert.match(hud, /12\.5000/);
+});
+
+test('recordPaperExecution atomically persists buy, add, sell, and rolls back cleanly on invalid input or constraint error', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-exec-test-'));
+  const dbPath = path.join(tmpDir, 'exec.sqlite');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, display_name TEXT, locale TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, user_id TEXT, name TEXT, strategy TEXT, pair TEXT, exchange TEXT,
+        status TEXT CHECK (status IN ('draft','paper_test','live_running','paused','error','stopped')),
+        config_json TEXT, capital_allocated REAL, capital_used REAL CHECK (capital_used >= 0),
+        total_pnl REAL, win_count INTEGER, loss_count INTEGER, max_drawdown REAL, total_trades INTEGER,
+        started_at INTEGER, last_order_at INTEGER, last_tick_at INTEGER, created_at INTEGER, updated_at INTEGER
+      );
+      CREATE TABLE trades (
+        id TEXT PRIMARY KEY, bot_id TEXT, pair TEXT, side TEXT CHECK (side IN ('buy','sell')),
+        entry_price REAL, exit_price REAL, quantity REAL, pnl REAL, fee REAL,
+        status TEXT CHECK (status IN ('open','filled','cancelled','failed')),
+        opened_at INTEGER, closed_at INTEGER, created_at INTEGER
+      );
+      CREATE TABLE paper_ledger_positions (
+        bot_id TEXT NOT NULL, symbol TEXT NOT NULL, signed_qty_base INTEGER NOT NULL,
+        open_notional_micro_usd INTEGER NOT NULL CHECK (open_notional_micro_usd >= 0),
+        open_margin_micro_usd INTEGER NOT NULL CHECK (open_margin_micro_usd >= 0),
+        fencing_token INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, symbol)
+      ) STRICT;
+    `);
+    db.close();
+
+    seedPaperBots(dbPath, 'A');
+    const db2 = new DatabaseSync(dbPath);
+    try {
+      const bot = { id: 'cc-a-h3-sol', pair: 'SOL/USDT' };
+      const positionMap = new Map();
+
+      // 1. Buy
+      recordPaperExecution(db2, { bot, signal: { action: 'buy', qty: 10, feeRate: 0.0004, reason: 'test-buy' }, price: 100, positionMap });
+      assert.equal(positionMap.get(bot.id).qty, 10);
+      assert.equal(db2.prepare('SELECT signed_qty_base FROM paper_ledger_positions WHERE bot_id=?').get(bot.id).signed_qty_base, 10_000_000);
+
+      // 2. Add
+      recordPaperExecution(db2, { bot, signal: { action: 'buy', qty: 10, feeRate: 0.0004, reason: 'test-add' }, price: 110, positionMap });
+      assert.equal(positionMap.get(bot.id).qty, 20);
+      assert.equal(positionMap.get(bot.id).avgEntry, 105);
+
+      // 3. Invalid qty rejected without mutating DB or positionMap
+      assert.throws(() => recordPaperExecution(db2, { bot, signal: { action: 'buy', qty: NaN, feeRate: 0.0004 }, price: 110, positionMap }), /Invalid paper execution/);
+      assert.equal(positionMap.get(bot.id).qty, 20);
+      assert.equal(db2.prepare('SELECT COUNT(*) AS c FROM trades').get().c, 2);
+
+      // 4. Full sell clears positionMap & records win
+      recordPaperExecution(db2, { bot, signal: { action: 'sell', qty: 20, feeRate: 0.0004, reason: 'test-sell' }, price: 115, positionMap });
+      assert.equal(positionMap.has(bot.id), false);
+      const botRow = db2.prepare('SELECT win_count, total_trades, capital_used FROM bots WHERE id=?').get(bot.id);
+      assert.equal(botRow.win_count, 1);
+      assert.equal(botRow.total_trades, 3);
+      assert.equal(botRow.capital_used, 0);
+    } finally {
+      db2.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

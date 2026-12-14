@@ -47,6 +47,7 @@ import { fileURLToPath } from 'node:url';
 
 import { detectAppleHardware, computeMetalServerPlan } from './hardware-profile.mjs';
 import { readD1CockpitSnapshot, readTickerLogTail, renderCashClawTopHud } from './hud/cc-top-hud.mjs';
+import { seedPaperBots } from './seed-paper-bots.mjs';
 
 // ---------------------------------------------------------------------------
 // Loopback proxy hygiene — set BEFORE any fetch/spawn (PolyKit pattern).
@@ -134,7 +135,7 @@ function resolveConfig() {
       hud: path.join(stateDir, 'hud-status.txt'),
       gatewayScript: path.join(SCRIPT_DIR, 'metal-gateway.mjs'),
       appRunner: path.join(SCRIPT_DIR, 'local-app-runner.mjs'),
-      tickerScript: path.join(SCRIPT_DIR, 'local-cron-ticker.mjs'),
+      tickerScript: path.join(SCRIPT_DIR, 'paper-bot-daemon.mjs'),
       statuslineScript: path.join(SCRIPT_DIR, 'hud', 'cc-statusline.sh'),
     },
   };
@@ -1011,7 +1012,10 @@ async function startTicker(cfg, { quiet = false } = {}) {
   const args = [
     cfg.paths.tickerScript,
     '--repo-root', cfg.repoRoot,
-    '--interval-sec', '300',
+    '--interval-sec', '30',
+    '--advisor-interval-sec', '1200',
+    '--gateway-port', String(cfg.gatewayPort),
+    '--api-key-file', cfg.apiKeyFile,
     '--state-dir', cfg.stateDir,
   ];
   const child = spawnDetached(process.execPath, ['--no-warnings', ...args], {
@@ -1020,7 +1024,7 @@ async function startTicker(cfg, { quiet = false } = {}) {
     env: { CASHCLAW_REPO_ROOT: cfg.repoRoot },
   });
   writeSecureFile(cfg.paths.tickerPid, `${child.pid}\n`);
-  if (!quiet) console.log(`[cashclaw-metal] cron ticker started (pid ${child.pid}, every 300s)`);
+  if (!quiet) console.log(`[cashclaw-metal] paper bot daemon started (pid ${child.pid}, 30s tick + 20m Qwen4 regime advisor)`);
   return child.pid;
 }
 
@@ -1069,7 +1073,7 @@ async function cmdStart(cfg, opts = {}) {
     }
     await startTicker(cfg);
     console.log(
-      '[cashclaw-metal] stack up: gateway :%d -> backend :%d (%s) | app %s | ticker 300s',
+      '[cashclaw-metal] stack up: gateway :%d -> backend :%d (%s) | app %s | daemon 30s',
       cfg.gatewayPort,
       cfg.backendPort,
       backend.mode,
@@ -1156,6 +1160,7 @@ function killPidFile(cfg, pidFile, label, commandRe) {
     }
     return false;
   }
+  let signaled = false;
   for (const candidate of candidates) {
     if (commandRe) {
       const procs = listProcsByRegex(commandRe);
@@ -1170,6 +1175,7 @@ function killPidFile(cfg, pidFile, label, commandRe) {
     }
     try {
       process.kill(candidate, 'SIGTERM');
+      signaled = true;
       console.log(`[cashclaw-metal] stopped ${label} (pid ${candidate})`);
     } catch {
       // ignore
@@ -1180,7 +1186,7 @@ function killPidFile(cfg, pidFile, label, commandRe) {
   } catch {
     // ignore
   }
-  return true;
+  return signaled;
 }
 
 function listenersOnPort(port) {
@@ -1223,7 +1229,39 @@ async function cmdStop(cfg) {
     }
   }
 
-  killPidFile(cfg, cfg.paths.tickerPid, 'ticker', /local-cron-ticker\.mjs\b/);
+  const stoppedTickerPids = [];
+  const tickerPidFromFile = readPidFile(cfg.paths.tickerPid);
+  if (killPidFile(cfg, cfg.paths.tickerPid, 'ticker', /(?:paper-bot-daemon|local-cron-ticker)\.mjs\b/) && tickerPidFromFile) {
+    stoppedTickerPids.push(tickerPidFromFile);
+  }
+  const repoEscaped = cfg.repoRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const repoAnchoredRe = new RegExp(`${repoEscaped}(?:/|\\s|$)`);
+  for (const p of listProcsByRegex(/(?:paper-bot-daemon|local-cron-ticker)\.mjs\b/) || []) {
+    if (repoAnchoredRe.test(p.command)) {
+      try {
+        process.kill(p.pid, 'SIGTERM');
+        stoppedTickerPids.push(p.pid);
+        console.log(`[cashclaw-metal] stopped ticker (pid ${p.pid})`);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (stoppedTickerPids.length > 0) {
+    const tickerDeadline = Date.now() + 5000;
+    while (Date.now() < tickerDeadline && stoppedTickerPids.some((pid) => isPidAlive(pid))) {
+      await sleep(200);
+    }
+    for (const pid of stoppedTickerPids) {
+      if (isPidAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
   await killAppProcessTree(cfg);
 
   // Final identity-gated listener check on :8787 (non-app-plane servers survive).
@@ -1361,7 +1399,7 @@ async function collectStatus(cfg) {
   }
   const appUp = await probeAppHealth(cfg);
   const appProcs = listProcsByRegex(/local-app-runner\.mjs\b/) || [];
-  const tickerProcs = listProcsByRegex(/local-cron-ticker\.mjs\b/) || [];
+  const tickerProcs = listProcsByRegex(/(?:paper-bot-daemon|local-cron-ticker)\.mjs\b/) || [];
   let heartbeat = null;
   try {
     heartbeat = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'ticker-heartbeat.json'), 'utf8'));
@@ -1439,12 +1477,19 @@ async function renderHudFrame(cfg, { filter = 'ALL' } = {}) {
   writeSecureFile(cfg.paths.hud, statuslineText);
   const d1Snap = readD1CockpitSnapshot(findD1Sqlite(cfg));
   const logLines = readTickerLogTail(cfg.paths.tickerLog, filter, 6);
+  let regimeInfo = null;
+  try {
+    regimeInfo = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'regime-advisor.json'), 'utf8'));
+  } catch {
+    regimeInfo = null;
+  }
   return renderCashClawTopHud({
     status: s,
     d1Snap,
     logLines,
     filter,
     appEnabled: isAppPlaneEnabled(),
+    regimeInfo,
   });
 }
 
@@ -1960,7 +2005,9 @@ Commands:
   stop                Stop launchd agent + ticker/app/gateway; :8090 only if CashClaw booted it
   restart             stop + start
   status [--json]     Live gateway/backend/app/ticker/D1/launchd health
-  hud                 Write state/hud-status.txt and print it
+  hud [--watch]       Bloomberg Terminal Cockpit (or one-shot snapshot + state/hud-status.txt)
+  seed-bots [--profile=A|B]
+                      Idempotently seed local D1 paper bots (Profile A or B, 100% Paper Mode)
   d1 migrate|preflight|status
   gate                npm run quality:gate
   bench [--runs=N] [--max-tokens=N]
@@ -1975,18 +2022,29 @@ async function main() {
     const hit = rest.find((a) => a.startsWith(`--${name}=`));
     return hit ? Number(hit.split('=')[1]) : undefined;
   };
+  const strOpt = (name, fb) => {
+    const hit = rest.find((a) => a.startsWith(`--${name}=`));
+    return hit ? hit.split('=').slice(1).join('=') : fb;
+  };
   const opts = {
     json: rest.includes('--json'),
     backendOnly: rest.includes('--backend-only'),
     withApp: rest.includes('--with-app'),
     watch: rest.includes('--watch'),
     restart: rest.includes('--restart'),
+    profile: strOpt('profile', 'A'),
     runs: optVal('runs'),
     maxTokens: optVal('max-tokens'),
   };
   const cfg = resolveConfig();
 
   switch (cmd) {
+    case 'seed-bots': {
+      const sqlite = findD1Sqlite(cfg);
+      const res = seedPaperBots(sqlite, opts.profile);
+      console.log(JSON.stringify(res, null, 2));
+      break;
+    }
     case 'doctor':
       await cmdDoctor(cfg, opts);
       break;

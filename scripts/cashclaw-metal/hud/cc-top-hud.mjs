@@ -89,7 +89,7 @@ export function readD1CockpitSnapshot(sqlitePath, { botLimit = 5, posLimit = 5 }
     let totalBots = 0;
     let activeBots = 0;
     if (tables.has('bots')) {
-      const c = db.prepare("SELECT COUNT(*) AS tot, SUM(CASE WHEN LOWER(status) IN ('running','active') THEN 1 ELSE 0 END) AS act FROM bots").get();
+      const c = db.prepare("SELECT COUNT(*) AS tot, SUM(CASE WHEN LOWER(status) IN ('paper_test','running','active') THEN 1 ELSE 0 END) AS act FROM bots").get();
       totalBots = Number(c?.tot ?? 0);
       activeBots = Number(c?.act ?? 0);
       bots = db
@@ -170,6 +170,7 @@ export function renderCashClawTopHud({
   columns = process.stdout.columns || 108,
   rows = process.stdout.rows || 30,
   appEnabled = false,
+  regimeInfo = null,
 } = {}) {
   const width = Math.max(84, Math.min(128, Number(columns) || 108));
   const inner = width - 4;
@@ -188,6 +189,14 @@ export function renderCashClawTopHud({
     : `${RED}STOPPED${RESET}`;
   const modeBadge = appEnabled ? `${YELLOW}WEB+TERM${RESET}` : `${CYAN}TERMINAL-ONLY${RESET}`;
   const gwBadge = g.up ? `${GREEN}GW:${g.port ?? 8093}${RESET}` : `${RED}GW:DOWN${RESET}`;
+  const regName = cleanText(regimeInfo?.regime || hb.regime || 'ranging', 'ranging').toUpperCase();
+  const regConfNum = Number(regimeInfo?.confidence);
+  const regConf = regimeInfo?.confidence != null && Number.isFinite(regConfNum) ? `(${regConfNum.toFixed(2)})` : '';
+  const regBadge = regName === 'HIGH_VOL_HALT'
+    ? `${RED}REG:${regName}${regConf}${RESET}`
+    : regName === 'TRENDING'
+      ? `${YELLOW}REG:${regName}${regConf}${RESET}`
+      : `${CYAN}REG:${regName}${regConf}${RESET}`;
 
   const snap = d1Snap || { ok: false, bots: [], positions: [], activeBots: 0, totalBots: 0, openPositions: 0, totalTrades: 0, realizedPnl: 0, openCircuitBreakers: 0, leases: 0 };
   const cbBadge = snap.openCircuitBreakers > 0 ? `${RED}CB:TRIP(${snap.openCircuitBreakers})${RESET}` : `${GREEN}CB:OK${RESET}`;
@@ -200,7 +209,7 @@ export function renderCashClawTopHud({
 
   const out = [];
   out.push(hline('='));
-  out.push(row(` ${BOLD}CASHCLAW DESK${RESET} | TICKER: ${tickerBadge} | PAPER | ${modeBadge} | ${gwBadge}`));
+  out.push(row(` ${BOLD}CASHCLAW DESK${RESET} | DAEMON: ${tickerBadge} | ${modeBadge} | ${gwBadge} | ${regBadge}`));
   out.push(hline('-'));
   out.push(
     row(
@@ -209,7 +218,7 @@ export function renderCashClawTopHud({
   );
   out.push(
     row(
-      `Metal: ${llmTag} | GW reqs ${g.metrics?.requestsTotal ?? 0} | 429/503/504 ${g.metrics?.status429 ?? 0}/${g.metrics?.status503 ?? 0}/${g.metrics?.status504 ?? 0} | Ticks ${hb.ticks ?? 0} (fail ${hb.failures ?? 0}) | Svc ${launchdTag}`,
+      `Metal: ${llmTag} | GW reqs ${g.metrics?.requestsTotal ?? 0} | 429/503/504 ${g.metrics?.status429 ?? 0}/${g.metrics?.status503 ?? 0}/${g.metrics?.status504 ?? 0} | Ticks ${hb.ticks ?? 0} (fail ${hb.consecutiveFailures ?? hb.failures ?? 0}) | Svc ${launchdTag}`,
     ),
   );
   out.push(hline('-'));
@@ -221,7 +230,8 @@ export function renderCashClawTopHud({
   } else {
     for (const bot of snap.bots) {
       const st = String(bot.status || 'idle').toUpperCase();
-      const stCol = st === 'RUNNING' || st === 'ACTIVE' ? `${GREEN}${st.padEnd(9)}${RESET}` : `${DIM}${st.padEnd(9)}${RESET}`;
+      const dispSt = st === 'PAPER_TEST' ? 'PAPER' : st;
+      const stCol = st === 'PAPER_TEST' || st === 'RUNNING' || st === 'ACTIVE' ? `${GREEN}${dispSt.padEnd(9)}${RESET}` : `${DIM}${dispSt.padEnd(9)}${RESET}`;
       out.push(
         row(
           `${cleanText(bot.name, bot.id).slice(0, 24).padEnd(24)} ${cleanText(bot.strategy, '-').slice(0, 18).padEnd(18)} ${cleanText(bot.pair, '-').slice(0, 12).padEnd(12)} ${stCol} ${`$${Number(bot.capital_allocated ?? 0).toFixed(0)}`.padStart(8)} ${padRight(colorPnl(bot.total_pnl), 9)} ${String(bot.total_trades ?? 0).padStart(6)}`,
@@ -237,11 +247,12 @@ export function renderCashClawTopHud({
     out.push(row(`${DIM}(no open paper ledger positions in local D1)${RESET}`));
   } else {
     for (const pos of snap.positions) {
+      const qtyBase = Number(pos.signed_qty_base ?? 0) / 1e6;
       const notional = Number(pos.open_notional_micro_usd ?? 0) / 1e6;
       const margin = Number(pos.open_margin_micro_usd ?? 0) / 1e6;
       out.push(
         row(
-          `${cleanText(pos.bot_id, '-').slice(0, 28).padEnd(28)} ${cleanText(pos.symbol, '-').slice(0, 14).padEnd(14)} ${Number(pos.signed_qty_base ?? 0).toFixed(4).padStart(12)} ${`$${notional.toFixed(2)}`.padStart(12)} ${`$${margin.toFixed(2)}`.padStart(12)}`,
+          `${cleanText(pos.bot_id, '-').slice(0, 28).padEnd(28)} ${cleanText(pos.symbol, '-').slice(0, 14).padEnd(14)} ${qtyBase.toFixed(4).padStart(12)} ${`$${notional.toFixed(2)}`.padStart(12)} ${`$${margin.toFixed(2)}`.padStart(12)}`,
         ),
       );
     }
