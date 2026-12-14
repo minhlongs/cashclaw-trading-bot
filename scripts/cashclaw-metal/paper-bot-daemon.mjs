@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 /**
- * paper-bot-daemon.mjs — 24/7 CashClaw Binh Pháp Paper Trading Daemon (ADR-001, $0 real money).
+ * paper-bot-daemon.mjs — 24/7 CashClaw Binh Pháp v2 Paper Trading Daemon (ADR-001, $0 real money).
  *
- * Maps PolyKit's deterministic Sun Tzu architecture onto CEX Spot + Perp paper execution:
- *   1. Thủy Kế / Quân Hình (`cex-war-posture.mjs`): 4-state WarPosture + Hard Kill-Switch (-3% daily / -10% MTM DD)
- *   2. Địa Hình + Dụng Gián (`cex-terrain-spies.mjs`): 5-Terrain Classifier + 5-Spy Counter-Intelligence on 4h candles
- *   3. Kỳ – Chính (`cex-ky-chinh-strategies.mjs`):
- *        - Chính Binh: 2-Leg Delta-Neutral Funding Carry (hurdle >= 15%/yr; 2%/yr -> Cash)
- *        - Kỳ Binh:    4H Volatility-Targeted Donchian Breakout + ATR Trailing SL + Thối Binh 12h Cooldown
- *   4. Honest VIP-0 Execution Simulator: buy@ask, sell@bid, real VIP-0 fees + vol slippage,
- *      live MTM Unrealized PnL + max_drawdown persisted atomically to local Miniflare D1 & durable state JSON.
- *   5. Slow-Loop Qwen4 `:8093` Regime Advisor (20m, non-blocking, fail-open, rich 4h candle + vol context).
+ * P0 + P1 + P2 Upgraded Engine:
+ *   - Real Perp `bookTicker` (`perpBid`/`perpAsk`/`perpLast`) + `markPrice` + `fundingRate8h` (captures basis risk!)
+ *   - Strictly evaluates CLOSED 4H candles (`candles.slice(0, -1)`) for signals (zero live repainting)
+ *     while checking Intrabar ATR Hard Stop-Loss on every 30s tick
+ *   - Deadlock-free `AN_BINH` 72h cooldown + `equityAtUtcMidnight` intraday loss + fail-closed MTM cache on timeout
+ *   - Chính Binh 2-Leg Delta-Neutral Carry (3-period persistence, exact 00/08/16 UTC settlement)
+ *   - Kỳ Binh Perp 2-Way (Long + Short, VIP-0 Perp fees, ATR 2.8x intrabar SL + 4H-close Donchian exit, Thối Binh 12h)
+ *   - Slow-Loop Qwen4 `:8093` Regime Advisor (20m, non-blocking after db.close(), fail-open)
  */
 
 import crypto from 'node:crypto';
@@ -22,6 +21,9 @@ import {
   computeCexWarPosture,
   computeSlippageBps,
   computeHonestFillPrice,
+  getNextFundingSettlementMs,
+  FUNDING_INTERVAL_MS,
+  DEFAULT_MAX_MTM_DD_PCT,
 } from './binh-phap/cex-war-posture.mjs';
 import {
   classifyCexTerrain,
@@ -31,7 +33,7 @@ import {
 } from './binh-phap/cex-terrain-spies.mjs';
 import {
   evaluateChinhCarry2Leg,
-  evaluateKyBreakout4h,
+  evaluateKyPerp2Way4h,
 } from './binh-phap/cex-ky-chinh-strategies.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -86,8 +88,9 @@ function readJsonSafe(filePath, fallback) {
 
 async function fetchBinanceTicker(pair) {
   const sym = pair.replace('/', '').toUpperCase();
-  const [spotRes, perpRes] = await Promise.allSettled([
+  const [spotRes, perpBookRes, premRes] = await Promise.allSettled([
     fetch(`https://api.binance.com/api/v3/ticker/bookTicker?symbol=${encodeURIComponent(sym)}`, { signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? r.json() : null)),
+    fetch(`https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=${encodeURIComponent(sym)}`, { signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? r.json() : null)),
     fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(sym)}`, { signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? r.json() : null)),
   ]);
   const spot = spotRes.status === 'fulfilled' ? spotRes.value : null;
@@ -96,17 +99,39 @@ async function fetchBinanceTicker(pair) {
   const last = bid > 0 && ask > 0 ? (bid + ask) / 2 : 0;
   if (!(last > 0)) return null;
   const spreadBps = ((ask - bid) / last) * 10_000;
-  const perp = perpRes.status === 'fulfilled' ? perpRes.value : null;
-  const fundingRate8h = Number(perp?.lastFundingRate ?? 0);
+
+  const pBook = perpBookRes.status === 'fulfilled' ? perpBookRes.value : null;
+  const prem = premRes.status === 'fulfilled' ? premRes.value : null;
+  const markPrice = Number(prem?.markPrice ?? last) || last;
+  const perpBid = Number(pBook?.bidPrice ?? markPrice) || markPrice;
+  const perpAsk = Number(pBook?.askPrice ?? markPrice) || markPrice;
+  const perpLast = perpBid > 0 && perpAsk > 0 ? (perpBid + perpAsk) / 2 : markPrice;
+  const fundingRate8h = Number(prem?.lastFundingRate ?? 0);
   const annualCarryBps = Number.isFinite(fundingRate8h) ? fundingRate8h * 3 * 365 * 10_000 : 0;
-  return { venue: 'binance', pair, bid, ask, last, spreadBps, annualCarryBps, ts: Date.now() };
+
+  return {
+    venue: 'binance',
+    pair,
+    bid,
+    ask,
+    last,
+    perpBid,
+    perpAsk,
+    perpLast,
+    markPrice,
+    spreadBps,
+    fundingRate8h: Number.isFinite(fundingRate8h) ? fundingRate8h : 0,
+    annualCarryBps,
+    ts: Date.now(),
+  };
 }
 
 async function fetchOkxTicker(pair) {
   const instId = pair.replace('/', '-').toUpperCase();
   const swapId = `${instId}-SWAP`;
-  const [spotRes, fundRes] = await Promise.allSettled([
+  const [spotRes, swapRes, fundRes] = await Promise.allSettled([
     fetch(`https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`, { signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? r.json() : null)),
+    fetch(`https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(swapId)}`, { signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? r.json() : null)),
     fetch(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(swapId)}`, { signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? r.json() : null)),
   ]);
   const row = spotRes.status === 'fulfilled' ? spotRes.value?.data?.[0] : null;
@@ -115,10 +140,30 @@ async function fetchOkxTicker(pair) {
   const last = Number(row?.last ?? (bid > 0 && ask > 0 ? (bid + ask) / 2 : 0));
   if (!(last > 0)) return null;
   const spreadBps = bid > 0 && ask > 0 ? ((ask - bid) / last) * 10_000 : 2;
+
+  const sRow = swapRes.status === 'fulfilled' ? swapRes.value?.data?.[0] : null;
+  const perpBid = Number(sRow?.bidPx ?? last) || last;
+  const perpAsk = Number(sRow?.askPx ?? last) || last;
+  const perpLast = Number(sRow?.last ?? (perpBid + perpAsk) / 2) || last;
   const fRow = fundRes.status === 'fulfilled' ? fundRes.value?.data?.[0] : null;
   const fundingRate8h = Number(fRow?.fundingRate ?? 0);
   const annualCarryBps = Number.isFinite(fundingRate8h) ? fundingRate8h * 3 * 365 * 10_000 : 0;
-  return { venue: 'okx', pair, bid: bid || last, ask: ask || last, last, spreadBps, annualCarryBps, ts: Date.now() };
+
+  return {
+    venue: 'okx',
+    pair,
+    bid: bid || last,
+    ask: ask || last,
+    last,
+    perpBid,
+    perpAsk,
+    perpLast,
+    markPrice: perpLast,
+    spreadBps,
+    fundingRate8h: Number.isFinite(fundingRate8h) ? fundingRate8h : 0,
+    annualCarryBps,
+    ts: Date.now(),
+  };
 }
 
 export async function fetchPublicTicker(exchange, pair) {
@@ -131,30 +176,33 @@ export async function fetchPublicTicker(exchange, pair) {
   return { ...main, crossVenueMid: alt?.last ?? null };
 }
 
-async function fetch4hCandles(exchange, pair, cacheMap) {
+/**
+ * Fetches CLOSED 4H candles only (`slice(0, -1)` drops the in-progress candle -> zero live repainting!).
+ */
+async function fetchClosed4hCandles(exchange, pair, cacheMap) {
   const key = `${exchange}:${pair}`;
   const cached = cacheMap.get(key);
-  if (cached && Date.now() - cached.fetchedAt < KLINES_TTL_MS && cached.candles.length >= 30) {
+  if (cached && Date.now() - cached.fetchedAt < KLINES_TTL_MS && cached.candles.length >= 60) {
     return cached.candles;
   }
-  let candles = [];
+  let rawCandles = [];
   try {
     if (exchange === 'okx') {
-      const instId = pair.replace('/', '-').toUpperCase();
-      const res = await fetch(`https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=4H&limit=65`, { signal: AbortSignal.timeout(8000) });
+      const instId = pair.replace('/', '-').toUpperCase() + '-SWAP';
+      const res = await fetch(`https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=4H&limit=260`, { signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const j = await res.json();
-        candles = (j?.data || [])
+        rawCandles = (j?.data || [])
           .map((r) => ({ openTime: Number(r[0]), open: Number(r[1]), high: Number(r[2]), low: Number(r[3]), close: Number(r[4]), volume: Number(r[5]) }))
           .reverse();
       }
     }
-    if (candles.length < 30) {
+    if (rawCandles.length < 200) {
       const sym = pair.replace('/', '').toUpperCase();
-      const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(sym)}&interval=4h&limit=65`, { signal: AbortSignal.timeout(8000) });
+      const res = await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(sym)}&interval=4h&limit=260`, { signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const rows = await res.json();
-        candles = (rows || []).map((r) => ({
+        rawCandles = (rows || []).map((r) => ({
           openTime: Number(r[0]),
           open: Number(r[1]),
           high: Number(r[2]),
@@ -165,9 +213,11 @@ async function fetch4hCandles(exchange, pair, cacheMap) {
       }
     }
   } catch { /* fallback to prior cache */ }
-  if (candles.length >= 30) {
-    cacheMap.set(key, { fetchedAt: Date.now(), candles });
-    return candles;
+  // Drop the last in-progress bar so indicators only ever see CLOSED 4H bars
+  const closed = rawCandles.length > 1 ? rawCandles.slice(0, -1) : [];
+  if (closed.length >= 60) {
+    cacheMap.set(key, { fetchedAt: Date.now(), candles: closed });
+    return closed;
   }
   return cached?.candles || [];
 }
@@ -197,7 +247,7 @@ async function runSlowLoopRegimeAdvisor({ gatewayPort, apiKeyFile, stateDir, mar
     }
     const prompt = [
       'You are a quantitative CEX regime classifier (Spy #5 of Binh Phap). Classify the current 4H market regime into strictly one of: "ranging", "trending", or "high_vol_halt".',
-      `Live 4H market snapshot (price, 24h%, realizedVol%, ATR%, annualCarryBps, terrain): ${JSON.stringify(marketSnapshot)}`,
+      `Live CLOSED-4H market snapshot (price, 24h%, realizedVol%, ATR%, annualCarryBps, terrain): ${JSON.stringify(marketSnapshot)}`,
       'Reply with ONLY a compact JSON object: {"regime":"ranging|trending|high_vol_halt","confidence":0.0-1.0,"note":"<=10 words"}',
     ].join('\n');
     const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
@@ -240,26 +290,37 @@ async function runSlowLoopRegimeAdvisor({ gatewayPort, apiKeyFile, stateDir, mar
   }
 }
 
+/**
+ * Pure MTM unrealized PnL (excludes already-booked funding payments; uses REAL perp bid/ask for perp legs!).
+ */
 export function computePositionMtmUsd(pos, ticker) {
   if (!pos || !(pos.qty > 0) || !(ticker?.last > 0)) return 0;
+  const pBid = ticker.perpBid || ticker.perpLast || ticker.bid || ticker.last;
+  const pAsk = ticker.perpAsk || ticker.perpLast || ticker.ask || ticker.last;
   if (pos.mode === '2leg') {
-    // Funding payments are already booked into bots.total_pnl & dailyRealizedPnl on accrue_funding;
-    // MTM strictly tracks unrealized mark-to-market spread/basis PnL to avoid double-counting.
     const spotMtm = (ticker.bid - pos.spotEntry) * pos.qty;
-    const perpMtm = (pos.perpEntry - ticker.ask) * pos.qty;
+    const perpMtm = (pos.perpEntry - pAsk) * pos.qty;
     return spotMtm + perpMtm;
+  }
+  if (pos.mode === 'perp') {
+    return pos.side === 'short'
+      ? (pos.avgEntry - pAsk) * pos.qty
+      : (pBid - pos.avgEntry) * pos.qty;
   }
   return (ticker.bid - pos.avgEntry) * pos.qty;
 }
 
 /**
- * Atomic D1 persistence for Binh Pháp paper executions (Honest VIP-0 fill prices & fees).
+ * Atomic D1 persistence for Binh Pháp v2 paper executions (Honest VIP-0 fill prices, basis & fees).
  */
 export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2, stateStore }) {
   const now = Date.now();
   const prev = stateStore.positions[bot.id] || null;
   const qty = Number(signal?.qty ?? prev?.qty ?? 0);
   const lastPx = Number(ticker?.last ?? 0);
+  const perpBid = Number(ticker?.perpBid ?? ticker?.perpLast ?? ticker?.bid ?? lastPx);
+  const perpAsk = Number(ticker?.perpAsk ?? ticker?.perpLast ?? ticker?.ask ?? lastPx);
+  const perpLast = Number(ticker?.perpLast ?? lastPx);
   if (!Number.isFinite(lastPx) || lastPx <= 0) {
     throw new Error(`Invalid ticker price=${ticker?.last}`);
   }
@@ -269,11 +330,11 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
   const tradeId = `tr_${bot.id}_${now}_${crypto.randomBytes(3).toString('hex')}`;
 
   if (signal.action === 'update_trail' && prev) {
-    stateStore.positions[bot.id] = { ...prev, peakPrice: signal.peakPrice, stopPrice: signal.stopPrice };
+    stateStore.positions[bot.id] = { ...prev, extremePrice: signal.extremePrice, stopPrice: signal.stopPrice };
     return { realizedDelta: 0 };
   }
 
-  if (signal.action === 'accrue_funding' && prev && prev.mode === '2leg') {
+  if (signal.action === 'accrue_funding' && prev && (prev.mode === '2leg' || prev.mode === 'perp')) {
     const payment = Number(signal.paymentUsd || 0);
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -283,14 +344,18 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
-    stateStore.positions[bot.id] = { ...prev, lastFundingMs: now, accruedFundingUsd: (prev.accruedFundingUsd || 0) + payment };
+    stateStore.positions[bot.id] = {
+      ...prev,
+      nextFundingMs: signal.nextFundingMs,
+      accruedFundingUsd: (prev.accruedFundingUsd || 0) + payment,
+    };
     console.log(`[daemon] [FUNDING] ${bot.id} ${signal.reason}`);
     return { realizedDelta: payment };
   }
 
   if (signal.action === 'open_2leg') {
     const spotFill = computeHonestFillPrice({ side: 'buy', bid: ticker.bid, ask: ticker.ask, last: lastPx, slippageBps });
-    const perpFill = computeHonestFillPrice({ side: 'sell', bid: ticker.bid, ask: ticker.ask, last: lastPx, slippageBps });
+    const perpFill = computeHonestFillPrice({ side: 'sell', bid: perpBid, ask: perpAsk, last: perpLast, slippageBps });
     const totalFee = qty * spotFill * signal.spotFeeRate + qty * perpFill * signal.perpFeeRate;
     const microQty = Math.round(qty * 1e6);
     const microNotional = Math.max(0, Math.round(qty * spotFill * 1e6));
@@ -328,7 +393,7 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
       perpEntry: perpFill,
       marginUsd: signal.marginUsd,
       entryFee: totalFee,
-      lastFundingMs: now,
+      nextFundingMs: signal.nextFundingMs,
       accruedFundingUsd: 0,
     };
     console.log(`[daemon] [CHINH-OPEN] ${bot.id} 2-LEG ${qty.toFixed(4)} ${bot.pair} spot@${spotFill.toFixed(2)} perp@${perpFill.toFixed(2)} fee=$${totalFee.toFixed(2)} (${signal.reason})`);
@@ -337,7 +402,7 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
 
   if (signal.action === 'close_2leg' && prev && prev.mode === '2leg') {
     const spotExit = computeHonestFillPrice({ side: 'sell', bid: ticker.bid, ask: ticker.ask, last: lastPx, slippageBps });
-    const perpExit = computeHonestFillPrice({ side: 'buy', bid: ticker.bid, ask: ticker.ask, last: lastPx, slippageBps });
+    const perpExit = computeHonestFillPrice({ side: 'buy', bid: perpBid, ask: perpAsk, last: perpLast, slippageBps });
     const exitFee = prev.qty * spotExit * signal.spotFeeRate + prev.qty * perpExit * signal.perpFeeRate;
     const netPnl = (spotExit - prev.spotEntry) * prev.qty + (prev.perpEntry - perpExit) * prev.qty - exitFee;
     const fullCarryTradePnl = netPnl + (prev.accruedFundingUsd || 0) - (prev.entryFee || 0);
@@ -362,23 +427,24 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
       throw err;
     }
     delete stateStore.positions[bot.id];
-    console.log(`[daemon] [CHINH-CLOSE] ${bot.id} 2-LEG ${prev.qty.toFixed(4)} ${bot.pair} pnl=${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(2)} (${signal.reason})`);
+    console.log(`[daemon] [CHINH-CLOSE] ${bot.id} 2-LEG ${prev.qty.toFixed(4)} ${bot.pair} pnl=${fullCarryTradePnl >= 0 ? '+' : ''}$${fullCarryTradePnl.toFixed(2)} (${signal.reason})`);
     return { realizedDelta: netPnl };
   }
 
-  if (signal.action === 'buy_spot') {
-    const fill = computeHonestFillPrice({ side: 'buy', bid: ticker.bid, ask: ticker.ask, last: lastPx, slippageBps });
+  if (signal.action === 'open_perp') {
+    const fill = computeHonestFillPrice({ side: signal.side === 'long' ? 'buy' : 'sell', bid: perpBid, ask: perpAsk, last: perpLast, slippageBps });
     const fee = qty * fill * signal.feeRate;
-    const microQty = Math.round(qty * 1e6);
+    const signedMicroQty = Math.round(qty * 1e6) * (signal.side === 'short' ? -1 : 1);
     const microNotional = Math.max(0, Math.round(qty * fill * 1e6));
     const capUsed = Math.max(0, Math.round(qty * fill * 100) / 100);
+    const tradeSide = signal.side === 'long' ? 'buy' : 'sell';
 
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(
         `INSERT INTO trades (id, bot_id, pair, side, entry_price, exit_price, quantity, pnl, fee, status, opened_at, closed_at, created_at)
-         VALUES (?, ?, ?, 'buy', ?, NULL, ?, ?, ?, 'filled', ?, ?, ?)`,
-      ).run(tradeId, bot.id, bot.pair, fill, qty, -fee, fee, now, now, now);
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, 'filled', ?, ?, ?)`,
+      ).run(tradeId, bot.id, bot.pair, tradeSide, fill, qty, -fee, fee, now, now, now);
       db.prepare(
         `INSERT INTO paper_ledger_positions (bot_id, symbol, signed_qty_base, open_notional_micro_usd, open_margin_micro_usd, fencing_token, updated_at_ms)
          VALUES (?, ?, ?, ?, ?, 1, ?)
@@ -388,7 +454,7 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
            open_margin_micro_usd = excluded.open_margin_micro_usd,
            fencing_token = paper_ledger_positions.fencing_token + 1,
            updated_at_ms = excluded.updated_at_ms`,
-      ).run(bot.id, bot.pair, microQty, microNotional, microNotional, now);
+      ).run(bot.id, bot.pair, signedMicroQty, microNotional, microNotional, now);
       db.prepare(
         `UPDATE bots SET capital_used = ?, total_pnl = total_pnl - ?, total_trades = total_trades + 1, last_order_at = ?, last_tick_at = ?, updated_at = ? WHERE id = ?`,
       ).run(capUsed, fee, now, now, now, bot.id);
@@ -398,33 +464,38 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
       throw err;
     }
     stateStore.positions[bot.id] = {
-      mode: 'spot',
+      mode: 'perp',
+      side: signal.side,
       qty,
       avgEntry: fill,
       entryFee: fee,
+      accruedFundingUsd: 0,
+      nextFundingMs: getNextFundingSettlementMs(now),
       stopPrice: signal.stopPrice,
-      peakPrice: fill,
+      extremePrice: fill,
     };
-    console.log(`[daemon] [KY-OPEN] ${bot.id} BUY ${qty.toFixed(5)} ${bot.pair} @${fill.toFixed(2)} sl=${signal.stopPrice.toFixed(2)} fee=$${fee.toFixed(2)} (${signal.reason})`);
+    console.log(`[daemon] [KY-OPEN] ${bot.id} PERP-${signal.side.toUpperCase()} ${qty.toFixed(5)} ${bot.pair} @${fill.toFixed(2)} sl=${signal.stopPrice.toFixed(2)} fee=$${fee.toFixed(2)} (${signal.reason})`);
     return { realizedDelta: -fee };
   }
 
-  if (signal.action === 'sell_spot' && prev && prev.mode === 'spot') {
-    const sellQty = Math.min(prev.qty, qty);
-    const fill = computeHonestFillPrice({ side: 'sell', bid: ticker.bid, ask: ticker.ask, last: lastPx, slippageBps });
-    const sellFee = sellQty * fill * signal.feeRate;
-    const netPnl = (fill - prev.avgEntry) * sellQty - sellFee;
-    const allocEntryFee = prev.qty > 0 ? (prev.entryFee || 0) * (sellQty / prev.qty) : 0;
-    const fullSpotTradePnl = netPnl - allocEntryFee;
-    const winInc = fullSpotTradePnl > 0 ? 1 : 0;
-    const lossInc = fullSpotTradePnl <= 0 ? 1 : 0;
+  if (signal.action === 'close_perp' && prev && prev.mode === 'perp') {
+    const closeQty = Math.min(prev.qty, qty);
+    const fill = computeHonestFillPrice({ side: prev.side === 'long' ? 'sell' : 'buy', bid: perpBid, ask: perpAsk, last: perpLast, slippageBps });
+    const exitFee = closeQty * fill * signal.feeRate;
+    const pricePnl = (prev.side === 'long' ? (fill - prev.avgEntry) : (prev.avgEntry - fill)) * closeQty;
+    const netPnl = pricePnl - exitFee;
+    const allocEntryFee = prev.qty > 0 ? (prev.entryFee || 0) * (closeQty / prev.qty) : 0;
+    const fullTradePnl = netPnl + (prev.accruedFundingUsd || 0) - allocEntryFee;
+    const winInc = fullTradePnl > 0 ? 1 : 0;
+    const lossInc = fullTradePnl <= 0 ? 1 : 0;
+    const tradeSide = prev.side === 'long' ? 'sell' : 'buy';
 
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(
         `INSERT INTO trades (id, bot_id, pair, side, entry_price, exit_price, quantity, pnl, fee, status, opened_at, closed_at, created_at)
-         VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, 'filled', ?, ?, ?)`,
-      ).run(tradeId, bot.id, bot.pair, prev.avgEntry, fill, sellQty, netPnl, sellFee, now, now, now);
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', ?, ?, ?)`,
+      ).run(tradeId, bot.id, bot.pair, tradeSide, prev.avgEntry, fill, closeQty, netPnl, exitFee, now, now, now);
       db.prepare(
         `UPDATE paper_ledger_positions SET signed_qty_base = 0, open_notional_micro_usd = 0, open_margin_micro_usd = 0, fencing_token = fencing_token + 1, updated_at_ms = ? WHERE bot_id = ? AND symbol = ?`,
       ).run(now, bot.id, bot.pair);
@@ -437,10 +508,8 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
       throw err;
     }
     delete stateStore.positions[bot.id];
-    if (signal.isStopLoss) {
-      stateStore.lastSlAtMs[bot.id] = now;
-    }
-    console.log(`[daemon] [KY-CLOSE] ${bot.id} SELL ${sellQty.toFixed(5)} ${bot.pair} @${fill.toFixed(2)} pnl=${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(2)} (${signal.reason})`);
+    if (signal.isStopLoss) stateStore.lastSlAtMs[bot.id] = now;
+    console.log(`[daemon] [KY-CLOSE] ${bot.id} PERP-${prev.side.toUpperCase()} ${closeQty.toFixed(5)} ${bot.pair} @${fill.toFixed(2)} pnl=${fullTradePnl >= 0 ? '+' : ''}$${fullTradePnl.toFixed(2)} (${signal.reason})`);
     return { realizedDelta: netPnl };
   }
 
@@ -464,13 +533,24 @@ async function main() {
     positions: {},
     lastSlAtMs: {},
     botPeaks: {},
+    recentCarryBps: {},
+    lastClosedBarTs: {},
     peakEquityUsd: 0,
+    equityAtUtcMidnight: 0,
+    anBinhUntilMs: 0,
     dailyKey: new Date().toISOString().slice(0, 10),
-    dailyRealizedPnl: 0,
   });
   stateStore.positions ||= {};
   stateStore.lastSlAtMs ||= {};
   stateStore.botPeaks ||= {};
+  stateStore.recentCarryBps ||= {};
+  stateStore.lastClosedBarTs ||= {};
+
+  const lastTickerByBot = new Map();
+  const klinesCache = new Map();
+  let lastAdvisorMs = 0;
+  let advisorInFlight = false;
+  let currentRegime = readJsonSafe(path.join(stateDir, 'regime-advisor.json'), {})?.regime || 'ranging';
 
   const hb = {
     pid: process.pid,
@@ -479,11 +559,11 @@ async function main() {
     lastStatus: 'starting',
     consecutiveFailures: 0,
     ticks: 0,
-    regime: 'ranging',
+    regime: currentRegime,
     posture: 'CHINH_CHIEN',
   };
   writeJsonAtomic(hbFile, hb);
-  console.log(`[daemon] started pid=${process.pid} mode=BINH-PHAP-VIP0-PAPER repo=${repoRoot} interval=${intervalMs / 1000}s advisor=${advisorIntervalMs / 1000}s`);
+  console.log(`[daemon] started pid=${process.pid} mode=BINH-PHAP-V2-VIP0-PAPER repo=${repoRoot} interval=${intervalMs / 1000}s advisor=${advisorIntervalMs / 1000}s`);
 
   let stopping = false;
   let wakeSleep = null;
@@ -495,11 +575,6 @@ async function main() {
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
 
-  const klinesCache = new Map();
-  let lastAdvisorMs = 0;
-  let advisorInFlight = false;
-  let currentRegime = readJsonSafe(path.join(stateDir, 'regime-advisor.json'), {})?.regime || 'ranging';
-
   while (!stopping) {
     let advisorSnapshot = null;
     if (fs.existsSync(pauseFile)) {
@@ -507,12 +582,6 @@ async function main() {
       writeJsonAtomic(hbFile, hb);
     } else {
       const t0 = Date.now();
-      const today = new Date().toISOString().slice(0, 10);
-      if (stateStore.dailyKey !== today) {
-        stateStore.dailyKey = today;
-        stateStore.dailyRealizedPnl = 0;
-      }
-
       const sqlitePath = findD1Sqlite(repoRoot);
       if (!sqlitePath || !fs.existsSync(sqlitePath)) {
         hb.consecutiveFailures += 1;
@@ -533,42 +602,75 @@ async function main() {
           for (const bot of bots) {
             totalAllocated += Number(bot.capital_allocated ?? 10_000);
             totalRealized += Number(bot.total_pnl ?? 0);
-            const [ticker, candles4h] = await Promise.all([
+            const [fetchedTicker, candles4h] = await Promise.all([
               fetchPublicTicker(bot.exchange, bot.pair),
-              fetch4hCandles(bot.exchange, bot.pair, klinesCache),
+              fetchClosed4hCandles(bot.exchange, bot.pair, klinesCache),
             ]);
-            if (!ticker || !(ticker.last > 0)) continue;
+            // Fail-closed MTM on ticker timeout: reuse last known ticker so losses are NEVER hidden
+            const ticker = fetchedTicker && fetchedTicker.last > 0 ? fetchedTicker : lastTickerByBot.get(bot.id) || null;
+            if (!ticker) continue;
+            if (fetchedTicker && fetchedTicker.last > 0) lastTickerByBot.set(bot.id, fetchedTicker);
+
             const pos = stateStore.positions[bot.id] || null;
             const mtm = computePositionMtmUsd(pos, ticker);
             totalOpenMtm += mtm;
-            botContexts.push({ bot, ticker, candles4h, pos, mtm });
+            botContexts.push({ bot, ticker, candles4h, pos, mtm, isFreshTicker: Boolean(fetchedTicker) });
           }
 
           const baseEquity = Math.max(1000, totalAllocated);
           const equityUsd = Math.max(100, baseEquity + totalRealized + totalOpenMtm);
+          const today = new Date().toISOString().slice(0, 10);
+          if (stateStore.dailyKey !== today || !(stateStore.equityAtUtcMidnight > 0)) {
+            stateStore.dailyKey = today;
+            stateStore.equityAtUtcMidnight = equityUsd;
+          }
           stateStore.peakEquityUsd = Math.max(stateStore.peakEquityUsd || baseEquity, equityUsd);
+
           const warPosture = computeCexWarPosture({
-            dailyRealizedPnl: stateStore.dailyRealizedPnl,
-            openMtmPnl: totalOpenMtm,
             equityUsd,
             peakEquityUsd: stateStore.peakEquityUsd,
+            equityAtUtcMidnight: stateStore.equityAtUtcMidnight,
+            anBinhUntilMs: stateStore.anBinhUntilMs || 0,
+            nowMs: Date.now(),
+            maxMtmDdPct: DEFAULT_MAX_MTM_DD_PCT,
           });
+          if (warPosture.rebasePeak) stateStore.peakEquityUsd = equityUsd;
+          stateStore.anBinhUntilMs = warPosture.anBinhUntilMs;
 
           const botTelemetry = [];
           const snapList = [];
 
-          for (const { bot, ticker, candles4h, pos, mtm } of botContexts) {
+          for (const { bot, ticker, candles4h, pos, mtm, isFreshTicker } of botContexts) {
             let cfg = {};
             try { cfg = JSON.parse(bot.config_json || '{}'); } catch { cfg = {}; }
-            const role = cfg.binhPhapRole || (bot.strategy === 'h3_maker' ? 'chinh_carry_2leg' : 'ky_breakout_4h');
+            const role = cfg.binhPhapRole || (bot.strategy === 'h3_maker' ? 'chinh_carry_2leg' : 'ky_perp_2way_4h');
+
+            const latestBarTs = candles4h.length > 0 ? candles4h[candles4h.length - 1].openTime : 0;
+            const onClosedBar = isFreshTicker && latestBarTs > 0 && latestBarTs !== (stateStore.lastClosedBarTs[bot.id] || 0);
+            if (onClosedBar) {
+              stateStore.lastClosedBarTs[bot.id] = latestBarTs;
+              // Sample recentCarryBps strictly on 8H UTC boundaries (3 samples = 24h, matching backtest)
+              const fundingBucket = Math.floor(Date.now() / FUNDING_INTERVAL_MS);
+              stateStore.lastCarryBucket ||= {};
+              if (stateStore.lastCarryBucket[bot.id] !== fundingBucket) {
+                stateStore.lastCarryBucket[bot.id] = fundingBucket;
+                const histCarry = stateStore.recentCarryBps[bot.id] || [];
+                histCarry.push(ticker.annualCarryBps);
+                if (histCarry.length > 6) histCarry.shift();
+                stateStore.recentCarryBps[bot.id] = histCarry;
+              }
+            }
+
             const terrain = classifyCexTerrain({
               candles4h,
               spreadBps: ticker.spreadBps,
               annualCarryBps: ticker.annualCarryBps,
               carryHurdleBps: Number(cfg.carryHurdleBps ?? 1500),
             });
+            const dir = terrain.breakoutDir || pos?.side || 'long';
             const fiveSpies = evaluateCexFiveSpies({
               candles4h,
+              direction: dir,
               lastPrice: ticker.last,
               annualCarryBps: ticker.annualCarryBps,
               crossVenueMid: ticker.crossVenueMid,
@@ -585,6 +687,7 @@ async function main() {
               pair: bot.pair,
               venue: ticker.venue,
               last: Number(ticker.last.toFixed(2)),
+              perpLast: Number((ticker.perpLast || ticker.last).toFixed(2)),
               change24hPct: Number(change24hPct.toFixed(2)),
               realizedVolPct: Number(realVol.toFixed(1)),
               atrPct: ticker.last > 0 ? Number(((atr / ticker.last) * 100).toFixed(2)) : 0,
@@ -593,25 +696,51 @@ async function main() {
             });
 
             const botEquity = Math.max(100, Number(bot.capital_allocated ?? 10_000) + Number(bot.total_pnl ?? 0) + mtm);
-            const sig = role === 'chinh_carry_2leg'
-              ? evaluateChinhCarry2Leg({ cfg: { ...cfg, capitalAllocated: bot.capital_allocated }, ticker, terrain, warPosture, position: pos, equityUsd: botEquity })
-              : evaluateKyBreakout4h({
-                  cfg: { ...cfg, capitalAllocated: bot.capital_allocated },
-                  ticker,
-                  candles4h,
-                  terrain,
-                  fiveSpies,
-                  warPosture,
-                  position: pos,
-                  lastSlAtMs: stateStore.lastSlAtMs[bot.id] || 0,
-                  equityUsd: botEquity,
-                });
+            let sig = null;
+            if (isFreshTicker) {
+              // Settle exact 00/08/16 UTC 8h funding for open Perp Kỳ Binh positions (parity with backtest)
+              if (pos && pos.mode === 'perp' && pos.nextFundingMs && Date.now() >= pos.nextFundingMs) {
+                const rate8h = Number.isFinite(ticker.fundingRate8h)
+                  ? ticker.fundingRate8h
+                  : ticker.annualCarryBps / (3 * 365 * 10_000);
+                const perpPx = ticker.perpLast || ticker.last;
+                const pay = pos.qty * perpPx * rate8h * (pos.side === 'short' ? 1 : -1);
+                sig = {
+                  action: 'accrue_funding',
+                  paymentUsd: pay,
+                  nextFundingMs: getNextFundingSettlementMs(Date.now()),
+                  reason: `ky-perp-8h-funding ${pay >= 0 ? '+' : ''}$${pay.toFixed(2)}`,
+                };
+              } else {
+                sig = role === 'chinh_carry_2leg'
+                  ? evaluateChinhCarry2Leg({
+                      cfg: { ...cfg, capitalAllocated: bot.capital_allocated },
+                      ticker,
+                      recentCarryBps: stateStore.recentCarryBps[bot.id] || [],
+                      terrain,
+                      warPosture,
+                      position: pos,
+                      equityUsd: botEquity,
+                    })
+                  : evaluateKyPerp2Way4h({
+                      cfg: { ...cfg, capitalAllocated: bot.capital_allocated, minSpyScore: ticker.crossVenueMid ? 2 : 1 },
+                      ticker,
+                      candles4h,
+                      terrain,
+                      fiveSpies,
+                      warPosture,
+                      position: pos,
+                      lastSlAtMs: stateStore.lastSlAtMs[bot.id] || 0,
+                      equityUsd: botEquity,
+                      onClosedBar,
+                    });
+              }
+            }
 
             let realizedDelta = 0;
             if (sig) {
               const execRes = recordPaperExecution(db, { bot, signal: sig, ticker, slippageBps: slipBps, stateStore });
               realizedDelta = execRes.realizedDelta;
-              stateStore.dailyRealizedPnl += realizedDelta;
               writeJsonAtomic(stateFile, stateStore);
             }
             const updatedBotEquity = Math.max(100, Number(bot.capital_allocated ?? 10_000) + Number(bot.total_pnl ?? 0) + realizedDelta + computePositionMtmUsd(stateStore.positions[bot.id], ticker));
@@ -643,7 +772,6 @@ async function main() {
             killSwitchTriggered: warPosture.killSwitchTriggered,
             openMtmUsd: Math.round(totalOpenMtm * 100) / 100,
             mtmDdPct: Math.round(warPosture.mtmDdPct * 10_000) / 100,
-            dailyRealizedPnl: Math.round(stateStore.dailyRealizedPnl * 100) / 100,
             equityUsd: Math.round(equityUsd * 100) / 100,
             bots: botTelemetry,
           });
@@ -673,7 +801,6 @@ async function main() {
       }
     }
 
-    // Slow-Loop Qwen4 :8093 Regime Advisor runs non-blocking AFTER db.close()
     if (
       !stopping &&
       !advisorInFlight &&

@@ -1,11 +1,18 @@
 /**
  * cex-war-posture.mjs — Thủy Kế / Quân Hình (4-State Deterministic CEX WarPosture)
- * + Honest VIP-0 Exchange Fee Schedule & Slippage Model.
+ * + Honest VIP-0 Exchange Fee Schedule, Slippage Model, and Exact UTC Funding Schedule.
  *
- * Mirrors PolyKit's `poly-binh-phap-engine.ts` (`computeWarPosture`), adapted for CEX:
- *   - Runs in <1ms with ZERO LLM calls on the hot-path
- *   - Enforces portfolio-level Hard Kill-Switch (daily loss <= -3% OR MTM DD <= -10%)
+ * P0 Upgrades:
+ *   - Unified `DEFAULT_MAX_MTM_DD_PCT = 0.12` between live daemon and backtest
+ *   - `AN_BINH` 72h cooldown + half-size recovery (eliminates permanent deadlock!)
+ *   - Intraday daily loss computed strictly from `equityNow - equityAtUtcMidnight`
+ *   - Exact 00:00 / 08:00 / 16:00 UTC funding settlement boundary helper
  */
+
+export const DEFAULT_MAX_DAILY_LOSS_PCT = 0.03;
+export const DEFAULT_MAX_MTM_DD_PCT = 0.12;
+export const AN_BINH_COOLDOWN_MS = 72 * 60 * 60 * 1000; // 72h recovery cooldown
+export const FUNDING_INTERVAL_MS = 8 * 60 * 60 * 1000;
 
 export const VIP0_FEES = Object.freeze({
   binance: Object.freeze({ spotMaker: 0.001, spotTaker: 0.001, perpMaker: 0.0002, perpTaker: 0.0005 }),
@@ -15,6 +22,13 @@ export const VIP0_FEES = Object.freeze({
 
 export function getVip0Fees(exchange) {
   return VIP0_FEES[String(exchange || 'binance').toLowerCase()] || VIP0_FEES.binance;
+}
+
+/**
+ * Returns the next exact 00:00 / 08:00 / 16:00 UTC settlement timestamp strictly after `nowMs`.
+ */
+export function getNextFundingSettlementMs(nowMs = Date.now()) {
+  return (Math.floor(nowMs / FUNDING_INTERVAL_MS) + 1) * FUNDING_INTERVAL_MS;
 }
 
 /**
@@ -41,37 +55,84 @@ export function computeHonestFillPrice({ side, bid, ask, last, slippageBps = 2 }
 
 /**
  * 4-State Sun Tzu WarPosture (TONG_CONG | CHINH_CHIEN | PHONG_NGU | AN_BINH).
- * Deterministic risk gate — never waits for a 20m LLM advisor to save the portfolio.
+ *
+ * Deadlock-free `AN_BINH` lifecycle:
+ *   - When daily loss >= maxDailyLossPct OR MTM DD >= maxMtmDdPct -> triggers `AN_BINH` (`flattenAll: true`)
+ *     and stamps `anBinhUntilMs = nowMs + AN_BINH_COOLDOWN_MS`.
+ *   - While `nowMs < anBinhUntilMs`, remains in `AN_BINH` (no new entries).
+ *   - Once `nowMs >= anBinhUntilMs`, signals `rebasePeak: true` and resumes in `PHONG_NGU` (0.5x sizing)
+ *     so the system recovers safely instead of bricking permanently.
  */
 export function computeCexWarPosture({
-  dailyRealizedPnl = 0,
-  openMtmPnl = 0,
   equityUsd = 10_000,
   peakEquityUsd = 10_000,
-  maxDailyLossPct = 0.03,
-  maxMtmDdPct = 0.10,
+  equityAtUtcMidnight = 10_000,
+  anBinhUntilMs = 0,
+  nowMs = Date.now(),
+  maxDailyLossPct = DEFAULT_MAX_DAILY_LOSS_PCT,
+  maxMtmDdPct = DEFAULT_MAX_MTM_DD_PCT,
 } = {}) {
   const rawEq = Number(equityUsd);
   const eq = Number.isFinite(rawEq) ? Math.max(1, rawEq) : 10_000;
   const rawPeak = Number(peakEquityUsd);
   const peak = Number.isFinite(rawPeak) ? Math.max(eq, rawPeak) : eq;
-  const dailyTotal = (Number(dailyRealizedPnl) || 0) + (Number(openMtmPnl) || 0);
-  const dailyLossPct = dailyTotal < 0 ? Math.abs(dailyTotal) / eq : 0;
+  const rawMid = Number(equityAtUtcMidnight);
+  const midnightEq = Number.isFinite(rawMid) && rawMid > 0 ? rawMid : eq;
+
+  const dailyDeltaUsd = eq - midnightEq;
+  const dailyLossPct = dailyDeltaUsd < 0 ? Math.abs(dailyDeltaUsd) / midnightEq : 0;
   const mtmDdPct = peak > 0 ? Math.max(0, (peak - eq) / peak) : 0;
 
-  if (dailyLossPct >= maxDailyLossPct || mtmDdPct >= maxMtmDdPct) {
+  // 1. Existing AN_BINH cooldown active
+  if (anBinhUntilMs > 0 && nowMs < anBinhUntilMs) {
     return {
       mode: 'AN_BINH',
       killSwitchTriggered: true,
       flattenAll: true,
       allowNewEntries: false,
       sizeMultiplier: 0,
+      rebasePeak: false,
+      anBinhUntilMs,
       dailyLossPct,
       mtmDdPct,
-      rationale: `KILL-SWITCH: daily=${(dailyLossPct * 100).toFixed(2)}% (cap ${(maxDailyLossPct * 100).toFixed(1)}%) or MTM DD=${(mtmDdPct * 100).toFixed(2)}% (cap ${(maxMtmDdPct * 100).toFixed(1)}%) -> flatten all & hold cash`,
+      rationale: `AN_BINH cooldown active (${Math.ceil((anBinhUntilMs - nowMs) / 3600_000)}h left) -> cash only`,
     };
   }
 
+  // 2. Cooldown just expired -> rebase peak to current equity & resume cautiously in PHONG_NGU (0.5x)
+  if (anBinhUntilMs > 0 && nowMs >= anBinhUntilMs) {
+    return {
+      mode: 'PHONG_NGU',
+      killSwitchTriggered: false,
+      flattenAll: false,
+      allowNewEntries: true,
+      sizeMultiplier: 0.5,
+      rebasePeak: true,
+      anBinhUntilMs: 0,
+      dailyLossPct,
+      mtmDdPct: 0,
+      rationale: `AN_BINH 72h cooldown complete -> rebased peak to $${eq.toFixed(0)}, resuming 0.5x PHONG_NGU`,
+    };
+  }
+
+  // 3. Fresh Kill-Switch breach -> enter AN_BINH for 72h
+  if (dailyLossPct >= maxDailyLossPct || mtmDdPct >= maxMtmDdPct) {
+    const nextUntil = nowMs + AN_BINH_COOLDOWN_MS;
+    return {
+      mode: 'AN_BINH',
+      killSwitchTriggered: true,
+      flattenAll: true,
+      allowNewEntries: false,
+      sizeMultiplier: 0,
+      rebasePeak: false,
+      anBinhUntilMs: nextUntil,
+      dailyLossPct,
+      mtmDdPct,
+      rationale: `KILL-SWITCH: daily=-${(dailyLossPct * 100).toFixed(2)}% or MTM DD=${(mtmDdPct * 100).toFixed(2)}% -> flatten all & 72h AN_BINH`,
+    };
+  }
+
+  // 4. Defensive posture (half-threshold breach)
   if (dailyLossPct >= maxDailyLossPct * 0.5 || mtmDdPct >= maxMtmDdPct * 0.5) {
     return {
       mode: 'PHONG_NGU',
@@ -79,22 +140,27 @@ export function computeCexWarPosture({
       flattenAll: false,
       allowNewEntries: true,
       sizeMultiplier: 0.5,
+      rebasePeak: false,
+      anBinhUntilMs: 0,
       dailyLossPct,
       mtmDdPct,
-      rationale: `Defensive: daily=-${(dailyLossPct * 100).toFixed(2)}% MTM DD=${(mtmDdPct * 100).toFixed(2)}% -> half size (0.5x)`,
+      rationale: `Defensive: daily=-${(dailyLossPct * 100).toFixed(2)}% MTM DD=${(mtmDdPct * 100).toFixed(2)}% -> 0.5x sizing`,
     };
   }
 
-  if (dailyTotal >= eq * 0.015 && mtmDdPct < 0.02) {
+  // 5. Press advantage
+  if (dailyDeltaUsd >= midnightEq * 0.015 && mtmDdPct < 0.02) {
     return {
       mode: 'TONG_CONG',
       killSwitchTriggered: false,
       flattenAll: false,
       allowNewEntries: true,
       sizeMultiplier: 1.25,
+      rebasePeak: false,
+      anBinhUntilMs: 0,
       dailyLossPct,
       mtmDdPct,
-      rationale: `Press advantage: daily=+$${dailyTotal.toFixed(2)} & DD<2% -> 1.25x sizing`,
+      rationale: `Press advantage: daily=+$${dailyDeltaUsd.toFixed(2)} & DD<2% -> 1.25x sizing`,
     };
   }
 
@@ -104,8 +170,10 @@ export function computeCexWarPosture({
     flattenAll: false,
     allowNewEntries: true,
     sizeMultiplier: 1.0,
+    rebasePeak: false,
+    anBinhUntilMs: 0,
     dailyLossPct,
     mtmDdPct,
-    rationale: `Standard engagement: daily=${dailyTotal >= 0 ? '+' : ''}$${dailyTotal.toFixed(2)} MTM DD=${(mtmDdPct * 100).toFixed(2)}%`,
+    rationale: `Standard engagement: daily=${dailyDeltaUsd >= 0 ? '+' : ''}$${dailyDeltaUsd.toFixed(2)} MTM DD=${(mtmDdPct * 100).toFixed(2)}%`,
   };
 }

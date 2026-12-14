@@ -10,10 +10,10 @@ import { computeMetalServerPlan } from './hardware-profile.mjs';
 import { createMetalGatewayServer } from './metal-gateway.mjs';
 import { renderCashClawTopHud, readD1CockpitSnapshot } from './hud/cc-top-hud.mjs';
 import { seedPaperBots } from './seed-paper-bots.mjs';
-import { parseRegimeJson, recordPaperExecution } from './paper-bot-daemon.mjs';
-import { computeCexWarPosture, computeHonestFillPrice, getVip0Fees } from './binh-phap/cex-war-posture.mjs';
+import { parseRegimeJson, recordPaperExecution, computePositionMtmUsd } from './paper-bot-daemon.mjs';
+import { computeCexWarPosture, computeHonestFillPrice, getVip0Fees, getNextFundingSettlementMs, AN_BINH_COOLDOWN_MS } from './binh-phap/cex-war-posture.mjs';
 import { classifyCexTerrain, evaluateCexFiveSpies } from './binh-phap/cex-terrain-spies.mjs';
-import { evaluateChinhCarry2Leg, evaluateKyBreakout4h } from './binh-phap/cex-ky-chinh-strategies.mjs';
+import { evaluateChinhCarry2Leg, evaluateKyPerp2Way4h } from './binh-phap/cex-ky-chinh-strategies.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -231,7 +231,7 @@ test('seedPaperBots seeds Binh Phap Profile A/B idempotently, retires legacy sca
   }
 });
 
-test('Binh Phap WarPosture, 5-Terrain, 5-Spy, Chinh Binh 2-Leg Carry, and Ky Binh 4H Breakout enforce VIP-0 & kill-switch', () => {
+test('Binh Phap v2 WarPosture 72h recovery, Orthogonal 5-Spy, Chinh 2-Leg persistence, and Ky Perp 2-Way intrabar SL', () => {
   assert.deepEqual(
     parseRegimeJson('```json\n{"regime":"trending","confidence":0.82,"note":"strong momentum"}\n```'),
     { regime: 'trending', confidence: 0.82, note: 'strong momentum' },
@@ -243,76 +243,106 @@ test('Binh Phap WarPosture, 5-Terrain, 5-Spy, Chinh Binh 2-Leg Carry, and Ky Bin
   const sellFill = computeHonestFillPrice({ side: 'sell', bid: 100, ask: 100.1, last: 100.05, slippageBps: 5 });
   assert.ok(buyFill > 100.1);
   assert.ok(sellFill < 100);
-  assert.equal(getVip0Fees('binance').spotTaker, 0.001);
+  assert.equal(getVip0Fees('binance').perpTaker, 0.0005);
 
-  // WarPosture Hard Kill-Switch on -3.5% daily loss
-  const wpKill = computeCexWarPosture({ dailyRealizedPnl: -350, openMtmPnl: 0, equityUsd: 10000, peakEquityUsd: 10000 });
+  // Exact 00/08/16 UTC funding boundary
+  const t0 = Date.UTC(2026, 5, 1, 7, 59, 0);
+  assert.equal(getNextFundingSettlementMs(t0), Date.UTC(2026, 5, 1, 8, 0, 0));
+
+  // WarPosture Hard Kill-Switch + deadlock-free 72h recovery
+  const wpKill = computeCexWarPosture({ equityUsd: 9600, peakEquityUsd: 10000, equityAtUtcMidnight: 10000, nowMs: 1_000_000 });
   assert.equal(wpKill.mode, 'AN_BINH');
   assert.equal(wpKill.killSwitchTriggered, true);
   assert.equal(wpKill.flattenAll, true);
+  assert.equal(wpKill.anBinhUntilMs, 1_000_000 + AN_BINH_COOLDOWN_MS);
 
-  const wpNormal = computeCexWarPosture({ dailyRealizedPnl: 0, openMtmPnl: 0, equityUsd: 10000, peakEquityUsd: 10000 });
+  const wpRecover = computeCexWarPosture({
+    equityUsd: 8800,
+    peakEquityUsd: 10000,
+    equityAtUtcMidnight: 8800,
+    anBinhUntilMs: wpKill.anBinhUntilMs,
+    nowMs: wpKill.anBinhUntilMs + 1000,
+  });
+  assert.equal(wpRecover.mode, 'PHONG_NGU');
+  assert.equal(wpRecover.rebasePeak, true);
+  assert.equal(wpRecover.allowNewEntries, true);
+  assert.equal(wpRecover.sizeMultiplier, 0.5);
+
+  const wpNormal = computeCexWarPosture({ equityUsd: 10000, peakEquityUsd: 10000, equityAtUtcMidnight: 10000 });
   assert.equal(wpNormal.mode, 'CHINH_CHIEN');
 
-  // Chinh Binh 2-Leg Carry refuses 219 bps/yr (below 1500 bps hurdle) -> holds cash
-  const lowCarry = evaluateChinhCarry2Leg({
+  // Chinh Binh requires 3-period persistence (single spike blocked!)
+  const singleSpike = evaluateChinhCarry2Leg({
     cfg: { carryHurdleBps: 1500 },
-    ticker: { venue: 'binance', last: 60, bid: 59.99, ask: 60.01, annualCarryBps: 219 },
-    terrain: { terrain: 'QUAI_DIA' },
-    warPosture: wpNormal,
-    position: null,
-  });
-  assert.equal(lowCarry, null);
-
-  // Opens 2-leg when carry >= 1500 bps/yr
-  const highCarry = evaluateChinhCarry2Leg({
-    cfg: { carryHurdleBps: 1500 },
-    ticker: { venue: 'binance', last: 60, bid: 59.99, ask: 60.01, annualCarryBps: 1850 },
+    ticker: { venue: 'binance', last: 60, perpLast: 60.02, annualCarryBps: 2000 },
+    recentCarryBps: [2000],
     terrain: { terrain: 'TRANH_DIA' },
     warPosture: wpNormal,
     position: null,
   });
-  assert.equal(highCarry?.action, 'open_2leg');
+  assert.equal(singleSpike, null);
 
-  // Synthetic 4h uptrend + breakout candles -> THONG_DIA + Ky Binh entry
+  const persistentCarry = evaluateChinhCarry2Leg({
+    cfg: { carryHurdleBps: 1500 },
+    ticker: { venue: 'binance', last: 60, perpLast: 60.02, annualCarryBps: 1850 },
+    recentCarryBps: [1600, 1750, 1850],
+    terrain: { terrain: 'TRANH_DIA' },
+    warPosture: wpNormal,
+    position: null,
+  });
+  assert.equal(persistentCarry?.action, 'open_2leg');
+
+  // computePositionMtmUsd uses real perpBid/perpAsk and does NOT double-count accruedFundingUsd
+  const mtm2Leg = computePositionMtmUsd(
+    { mode: '2leg', qty: 10, spotEntry: 100, perpEntry: 100.1, accruedFundingUsd: 50 },
+    { bid: 101, ask: 101.1, last: 101.05, perpBid: 101, perpAsk: 101.1 },
+  );
+  assert.ok(Math.abs(mtm2Leg) < 5);
+
+  // Synthetic 65-bar 4h uptrend + breakout -> THONG_DIA (long) + Orthogonal 5-Spy (NO free singleVenue point!)
   const candles = [];
-  for (let i = 0; i < 40; i += 1) {
-    const base = 100 + i * 0.5;
+  for (let i = 0; i < 65; i += 1) {
+    const base = 100 + i * 0.4;
     candles.push({ openTime: i * 14400_000, open: base, high: base + 1.5, low: base - 1.5, close: base + 0.4, volume: 1000 });
   }
-  candles.push({ openTime: 40 * 14400_000, open: 120, high: 126, low: 119.5, close: 125.5, volume: 1800 });
+  candles.push({ openTime: 65 * 14400_000, open: 126, high: 132, low: 125.5, close: 131.5, volume: 1800 });
 
   const ter = classifyCexTerrain({ candles4h: candles, spreadBps: 2, annualCarryBps: 200 });
   assert.equal(ter.terrain, 'THONG_DIA');
-  const spies = evaluateCexFiveSpies({ candles4h: candles, lastPrice: 125.5, annualCarryBps: 200, crossVenueMid: 125.52, qwenRegime: 'trending' });
-  assert.ok(spies.score >= 4);
-  assert.equal(spies.decoyTrapDetected, false);
+  assert.equal(ter.breakoutDir, 'long');
+  const spiesNoCross = evaluateCexFiveSpies({ candles4h: candles, direction: 'long', lastPrice: 131.5, annualCarryBps: 200, crossVenueMid: null, qwenRegime: 'ranging' });
+  assert.equal(spiesNoCross.spiesAligned.includes('singleVenue'), false);
+  assert.equal(spiesNoCross.spiesAligned.includes('htf1dTrend'), true);
+  assert.equal(spiesNoCross.spiesAligned.includes('closedVolExp'), true);
 
-  const kyEntry = evaluateKyBreakout4h({
-    ticker: { venue: 'binance', last: 125.5, bid: 125.48, ask: 125.52, annualCarryBps: 200 },
+  const kyLong = evaluateKyPerp2Way4h({
+    ticker: { venue: 'binance', last: 131.5, perpLast: 131.5, annualCarryBps: 200 },
     candles4h: candles,
     terrain: ter,
-    fiveSpies: spies,
+    fiveSpies: spiesNoCross,
     warPosture: wpNormal,
     position: null,
     lastSlAtMs: 0,
     nowMs: 100_000_000,
+    onClosedBar: true,
   });
-  assert.equal(kyEntry?.action, 'buy_spot');
-  assert.ok(kyEntry.stopPrice < 125.5);
+  assert.equal(kyLong?.action, 'open_perp');
+  assert.equal(kyLong?.side, 'long');
 
-  // Thoi Binh 12h Post-SL Cooldown blocks immediate re-entry
-  const kyCooldown = evaluateKyBreakout4h({
-    ticker: { venue: 'binance', last: 125.5, bid: 125.48, ask: 125.52, annualCarryBps: 200 },
+  // Intrabar SL triggers on bar.low <= stopPrice even when close is above stopPrice
+  const intrabarSl = evaluateKyPerp2Way4h({
+    ticker: { venue: 'binance', last: 130, perpLast: 130, barOpen: 129 },
     candles4h: candles,
     terrain: ter,
-    fiveSpies: spies,
+    fiveSpies: spiesNoCross,
     warPosture: wpNormal,
-    position: null,
-    lastSlAtMs: 100_000_000 - 3600_000,
-    nowMs: 100_000_000,
+    position: { mode: 'perp', side: 'long', qty: 10, avgEntry: 131.5, stopPrice: 124, extremePrice: 132 },
+    onClosedBar: false,
+    intrabarLow: 122.5,
+    intrabarHigh: 131,
   });
-  assert.equal(kyCooldown, null);
+  assert.equal(intrabarSl?.action, 'close_perp');
+  assert.equal(intrabarSl?.exitPriceOverride, 124);
 
   // HUD renders WarPosture + Terrain + MTM + MaxDD + REG
   const hud = renderCashClawTopHud({
@@ -338,7 +368,7 @@ test('Binh Phap WarPosture, 5-Terrain, 5-Spy, Chinh Binh 2-Leg Carry, and Ky Bin
   assert.match(hud, /12\.5000/);
 });
 
-test('recordPaperExecution atomically persists 2-leg carry and 4h spot breakout with rollback on invalid input', () => {
+test('recordPaperExecution atomically persists 2-leg carry and Perp 2-Way (long/short) with rollback on invalid input', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-exec-test-'));
   const dbPath = path.join(tmpDir, 'exec.sqlite');
   const db = new DatabaseSync(dbPath);
@@ -373,23 +403,24 @@ test('recordPaperExecution atomically persists 2-leg carry and 4h spot breakout 
     try {
       const stateStore = { positions: {}, lastSlAtMs: {} };
       const bot2Leg = { id: 'cc-bp-a-chinh-sol', pair: 'SOL/USDT' };
-      const ticker = { bid: 99.95, ask: 100.05, last: 100 };
+      const ticker = { bid: 99.95, ask: 100.05, last: 100, perpBid: 100.05, perpAsk: 100.15, perpLast: 100.1 };
 
-      // 1. Open 2-leg carry + accrue funding + close
-      recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'open_2leg', qty: 10, marginUsd: 1000, spotFeeRate: 0.001, perpFeeRate: 0.0005, reason: 'test-2leg' }, ticker, slippageBps: 2, stateStore });
+      // 1. Open 2-leg carry + accrue UTC funding + close -> win_count=1 when funding beats fees
+      recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'open_2leg', qty: 10, marginUsd: 1000, spotFeeRate: 0.001, perpFeeRate: 0.0005, nextFundingMs: 1000, reason: 'test-2leg' }, ticker, slippageBps: 2, stateStore });
       assert.equal(stateStore.positions[bot2Leg.id].mode, '2leg');
-      recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'accrue_funding', paymentUsd: 5.5, reason: 'test-fund' }, ticker, slippageBps: 2, stateStore });
-      assert.equal(stateStore.positions[bot2Leg.id].accruedFundingUsd, 5.5);
+      recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'accrue_funding', paymentUsd: 12.5, nextFundingMs: 2000, reason: 'test-fund' }, ticker, slippageBps: 2, stateStore });
       recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'close_2leg', qty: 10, spotFeeRate: 0.001, perpFeeRate: 0.0005, reason: 'test-close' }, ticker, slippageBps: 2, stateStore });
       assert.equal(stateStore.positions[bot2Leg.id], undefined);
+      assert.equal(db2.prepare('SELECT win_count FROM bots WHERE id=?').get(bot2Leg.id).win_count, 1);
 
-      // 2. Spot breakout buy + stop-loss sets Thoi Binh lastSlAtMs
+      // 2. Perp 2-Way short open + profitable close
       const botKy = { id: 'cc-bp-a-ky-btc', pair: 'BTC/USDT' };
-      recordPaperExecution(db2, { bot: botKy, signal: { action: 'buy_spot', qty: 0.05, feeRate: 0.001, stopPrice: 45000, peakPrice: 47000, reason: 'test-ky' }, ticker: { bid: 46990, ask: 47010, last: 47000 }, slippageBps: 2, stateStore });
-      assert.throws(() => recordPaperExecution(db2, { bot: botKy, signal: { action: 'buy_spot', qty: NaN, feeRate: 0.001 }, ticker: { bid: 46990, ask: 47010, last: 47000 }, stateStore }), /Invalid paper execution/);
-      recordPaperExecution(db2, { bot: botKy, signal: { action: 'sell_spot', qty: 0.05, feeRate: 0.001, isStopLoss: true, reason: 'test-sl' }, ticker: { bid: 44990, ask: 45010, last: 45000 }, slippageBps: 2, stateStore });
+      recordPaperExecution(db2, { bot: botKy, signal: { action: 'open_perp', side: 'short', qty: 0.1, feeRate: 0.0005, stopPrice: 49000, extremePrice: 47000, reason: 'test-short' }, ticker: { last: 47000, perpBid: 46995, perpAsk: 47005, perpLast: 47000 }, slippageBps: 2, stateStore });
+      assert.equal(stateStore.positions[botKy.id].side, 'short');
+      assert.throws(() => recordPaperExecution(db2, { bot: botKy, signal: { action: 'open_perp', side: 'long', qty: NaN, feeRate: 0.0005 }, ticker: { last: 47000, perpLast: 47000 }, stateStore }), /Invalid paper execution/);
+      recordPaperExecution(db2, { bot: botKy, signal: { action: 'close_perp', side: 'short', qty: 0.1, feeRate: 0.0005, isStopLoss: false, reason: 'test-short-tp' }, ticker: { last: 45000, perpBid: 44995, perpAsk: 45005, perpLast: 45000 }, slippageBps: 2, stateStore });
       assert.equal(stateStore.positions[botKy.id], undefined);
-      assert.ok(stateStore.lastSlAtMs[botKy.id] > 0);
+      assert.equal(db2.prepare('SELECT win_count FROM bots WHERE id=?').get(botKy.id).win_count, 1);
     } finally {
       db2.close();
     }
