@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { computeMetalServerPlan } from './hardware-profile.mjs';
 import { createMetalGatewayServer } from './metal-gateway.mjs';
+import { renderCashClawTopHud } from './hud/cc-top-hud.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATUSLINE = path.join(__dirname, 'hud', 'cc-statusline.sh');
@@ -152,4 +153,24 @@ test('cashclaw-metal defaults to Terminal-Only (0 local :8787 web server unless 
   assert.match(src, /appTag = s\.app\.up \? 'up' : isAppPlaneEnabled\(\) \? 'dn' : 'off'/);
   assert.match(src, /process\.stdin\.removeListener\('data', onData\)/);
   assert.match(src, /finally\s*\{\s*restoreTty\(\);/);
+
+  const frame = renderCashClawTopHud({
+    status: {
+      backend: { mode: 'attached', port: 8090, pid: 1234, rssGb: 5.8 },
+      gateway: { up: true, port: 8093, metrics: { requestsTotal: 12, status429: 0, status503: 0, status504: 0 } },
+      ticker: { alive: true, pid: 5678, heartbeat: { lastTickMs: Date.now() - 5000, ticks: 9, failures: 0 } },
+      d1: { ok: true, tables: 35 },
+      launchd: { loaded: true },
+    },
+    d1Snap: { ok: true, bots: [], positions: [], activeBots: 0, totalBots: 0, openPositions: 0, totalTrades: 0, realizedPnl: 0, openCircuitBreakers: 0, leases: 1 },
+    logLines: ['[ticker] tick #9 ok elapsedMs=1'],
+    columns: 108,
+    rows: 30,
+  });
+  assert.match(frame, /CASHCLAW DESK/);
+  assert.match(frame, /TERMINAL-ONLY/);
+  assert.match(frame, /ACTIVE BOTS/);
+  assert.match(frame, /PAPER LEDGER POSITIONS/);
+  assert.match(frame, /LIVE CRON \/ EVENT TAPE/);
+  assert.doesNotMatch(frame, /app\s+DOWN/);
 });

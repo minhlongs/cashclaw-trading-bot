@@ -46,6 +46,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { detectAppleHardware, computeMetalServerPlan } from './hardware-profile.mjs';
+import { readD1CockpitSnapshot, readTickerLogTail, renderCashClawTopHud } from './hud/cc-top-hud.mjs';
 
 // ---------------------------------------------------------------------------
 // Loopback proxy hygiene — set BEFORE any fetch/spawn (PolyKit pattern).
@@ -1421,7 +1422,7 @@ async function cmdStatus(cfg, opts = {}) {
   for (const line of fmtStatusLines(s)) console.log(line);
 }
 
-async function renderHudFrame(cfg) {
+async function renderHudFrame(cfg, { filter = 'ALL' } = {}) {
   const s = await collectStatus(cfg);
   const b = s.backend;
   const g = s.gateway;
@@ -1429,24 +1430,36 @@ async function renderHudFrame(cfg) {
   const hb = t.heartbeat || {};
   const ageSec = hb.lastTickMs ? Math.round((Date.now() - hb.lastTickMs) / 1000) : null;
   const appTag = s.app.up ? 'up' : isAppPlaneEnabled() ? 'dn' : 'off';
-  const text = [
+  const statuslineText = [
     `cashclaw ${g.up ? 'GW:up' : 'GW:dn'} ${b.mode === 'attached' ? 'LLM:attach' : b.mode === 'booted' ? 'LLM:own' : 'LLM:dn'} app:${appTag} tick:${t.alive ? (ageSec != null ? `${ageSec}s` : 'idle') : 'dn'} d1:${s.d1.ok ? 'ok' : 'no'}`,
     '',
     ...fmtStatusLines(s),
     '',
   ].join('\n');
-  writeSecureFile(cfg.paths.hud, text);
-  return text;
+  writeSecureFile(cfg.paths.hud, statuslineText);
+  const d1Snap = readD1CockpitSnapshot(findD1Sqlite(cfg));
+  const logLines = readTickerLogTail(cfg.paths.tickerLog, filter, 6);
+  return renderCashClawTopHud({
+    status: s,
+    d1Snap,
+    logLines,
+    filter,
+    appEnabled: isAppPlaneEnabled(),
+  });
 }
 
 async function cmdHud(cfg, { quiet = false, watch = false } = {}) {
   if (!watch) {
-    const text = await renderHudFrame(cfg);
-    if (!quiet) console.log(text.trimEnd());
+    const frame = await renderHudFrame(cfg);
+    if (!quiet) console.log(frame);
     return;
   }
+  const FILTERS = ['ALL', 'TICKS', 'ERR'];
+  let filterIdx = 0;
   let stopped = false;
+  let refreshNow = false;
   const restoreTty = () => {
+    process.stdout.write('\x1b[?25h');
     if (process.stdin.isTTY) {
       try { process.stdin.setRawMode(false); } catch { /* ignore */ }
     }
@@ -1457,7 +1470,14 @@ async function cmdHud(cfg, { quiet = false, watch = false } = {}) {
   };
   const onData = (chunk) => {
     const key = chunk.toString('utf8');
-    if (key === 'q' || key === 'Q' || key === '\u0003') stop();
+    if (key === 'q' || key === 'Q' || key === '\u0003') {
+      stop();
+    } else if (key === 'f' || key === 'F') {
+      filterIdx = (filterIdx + 1) % FILTERS.length;
+      refreshNow = true;
+    } else if (key === ' ') {
+      refreshNow = true;
+    }
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
@@ -1468,11 +1488,13 @@ async function cmdHud(cfg, { quiet = false, watch = false } = {}) {
       process.stdin.on('data', onData);
     } catch { /* non-fatal */ }
   }
+  process.stdout.write('\x1b[?25l');
   try {
     while (!stopped) {
-      const text = await renderHudFrame(cfg);
-      process.stdout.write(`\x1b[2J\x1b[H=== CASHCLAW TERMINAL COCKPIT (Terminal-Only, 0 web server) ===\n${text}[q] quit | refreshes every 3s\n`);
-      for (let i = 0; i < 30 && !stopped; i++) await sleep(100);
+      refreshNow = false;
+      const frame = await renderHudFrame(cfg, { filter: FILTERS[filterIdx] });
+      process.stdout.write(`\x1b[2J\x1b[H${frame}\n`);
+      for (let i = 0; i < 30 && !stopped && !refreshNow; i++) await sleep(100);
     }
   } finally {
     restoreTty();
