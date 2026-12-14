@@ -137,6 +137,9 @@ export function createMetalGatewayServer(opts = {}) {
   // DUAL-KEY: the token forwarded upstream may differ from the client-verified token.
   // When attaching to a PolyKit-owned :8090, upstreamApiKeyFile points at PolyKit's secret.
   const upstreamApiKeyFile = opts.upstreamApiKeyFile || '';
+  const upstreamKeyMode =
+    opts.upstreamKeyMode ||
+    (upstreamApiKeyFile && upstreamApiKeyFile !== apiKeyFile ? 'polykit' : 'own');
   const pauseAllPath = opts.pauseAllPath || '';
   const startLockPath = opts.startLockPath || '';
   const stateDir = opts.stateDir || (pauseAllPath ? path.dirname(pauseAllPath) : '');
@@ -272,6 +275,8 @@ export function createMetalGatewayServer(opts = {}) {
         status: backendUp ? 'ok' : isGatewayOnlyProbe ? 'ok' : 'loading',
         gateway: 'up',
         gatewayVersion,
+        upstreamKeyMode,
+        maxConcurrentMessages,
         backend: backendUp ? 'up' : 'down',
       });
       clientRes.writeHead(statusCode, {
@@ -585,6 +590,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const startLockPath = flags['start-lock-file'] || '';
   const stateDir = flags['state-dir'] || (pauseAllPath ? path.dirname(pauseAllPath) : '');
   const cashclawScript = flags['cashclaw-script'] || '';
+  const upstreamKeyMode = flags['upstream-key-mode'] || '';
+  const maxConcurrentMessages = flags['max-concurrent-messages']
+    ? Math.max(1, Number(flags['max-concurrent-messages']) || 1)
+    : undefined;
 
   const wakeCommand = cashclawScript
     ? {
@@ -600,6 +609,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     backendPort,
     apiKeyFile,
     upstreamApiKeyFile,
+    upstreamKeyMode: upstreamKeyMode || undefined,
+    maxConcurrentMessages,
     pauseAllPath,
     startLockPath,
     stateDir,

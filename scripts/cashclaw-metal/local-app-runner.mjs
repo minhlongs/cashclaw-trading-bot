@@ -48,6 +48,7 @@ function findRepoRoot(startDir) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const repoRoot = path.resolve(args['repo-root'] || findRepoRoot(process.cwd()));
+  const stateDir = args['state-dir'] ? path.resolve(args['state-dir']) : '';
   const port = Number(args['port']) || 8787;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
     console.error(`[app-runner] invalid port: ${args['port']}`);
@@ -80,6 +81,16 @@ function main() {
     env: { ...process.env, NODE_ENV: 'preview' },
   });
 
+  const pgidFile = stateDir ? path.join(stateDir, 'app-pgid.pid') : '';
+  if (pgidFile && child.pid) {
+    try {
+      fs.writeFileSync(pgidFile, `${child.pid}\n`, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  let killTimer = null;
   const forward = (signal) => {
     try {
       process.kill(-child.pid, signal);
@@ -90,11 +101,29 @@ function main() {
         // ignore
       }
     }
+    if (signal === 'SIGTERM' && !killTimer) {
+      killTimer = setTimeout(() => {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // already exited
+        }
+      }, 3000);
+      killTimer.unref?.();
+    }
   };
   process.on('SIGTERM', () => forward('SIGTERM'));
   process.on('SIGINT', () => forward('SIGINT'));
 
   child.on('exit', (code, signal) => {
+    if (killTimer) clearTimeout(killTimer);
+    if (pgidFile) {
+      try {
+        fs.unlinkSync(pgidFile);
+      } catch {
+        // ignore
+      }
+    }
     console.log(`[app-runner] preview exited code=${code} signal=${signal ?? '-'}`);
     process.exit(code == null ? 1 : code);
   });

@@ -118,6 +118,7 @@ function resolveConfig() {
     paths: {
       gatewayPid: path.join(stateDir, 'gateway.pid'),
       appPid: path.join(stateDir, 'app.pid'),
+      appPgid: path.join(stateDir, 'app-pgid.pid'),
       tickerPid: path.join(stateDir, 'ticker.pid'),
       llamaPid: path.join(stateDir, 'llama.pid'),
       supervisePid: path.join(stateDir, 'supervise.pid'),
@@ -133,6 +134,7 @@ function resolveConfig() {
       gatewayScript: path.join(SCRIPT_DIR, 'metal-gateway.mjs'),
       appRunner: path.join(SCRIPT_DIR, 'local-app-runner.mjs'),
       tickerScript: path.join(SCRIPT_DIR, 'local-cron-ticker.mjs'),
+      statuslineScript: path.join(SCRIPT_DIR, 'hud', 'cc-statusline.sh'),
     },
   };
 }
@@ -362,13 +364,24 @@ async function isBackendHealthy(cfg, token) {
   }
 }
 
-async function probeGatewayHealth(cfg) {
+async function probeGatewayInfo(cfg) {
   try {
     const res = await httpRequestJson(`http://127.0.0.1:${cfg.gatewayPort}/gateway/health`, { timeoutMs: 3000 });
-    return res.ok && res.body?.gateway === 'up';
+    return {
+      ok: Boolean(res.ok && res.body?.gateway === 'up'),
+      gatewayVersion: res.body?.gatewayVersion ?? null,
+      upstreamKeyMode: res.body?.upstreamKeyMode ?? null,
+      maxConcurrentMessages:
+        typeof res.body?.maxConcurrentMessages === 'number' ? res.body.maxConcurrentMessages : null,
+    };
   } catch {
-    return false;
+    return { ok: false, gatewayVersion: null, upstreamKeyMode: null, maxConcurrentMessages: null };
   }
+}
+
+async function probeGatewayHealth(cfg) {
+  const info = await probeGatewayInfo(cfg);
+  return info.ok;
 }
 
 async function probeAppHealth(cfg) {
@@ -662,10 +675,19 @@ async function detectBackendMode(cfg) {
   }
   const ownKey = readExpectedToken(cfg.apiKeyFile, '');
   const polykitKey = readExpectedToken(cfg.polykitApiKeyFile, '');
-  const token = polykitKey || ownKey;
-  const healthy = procs.length > 0 ? await isBackendHealthy(cfg, token) : false;
+  const isBootedOwner = Boolean(owner?.mode === 'booted' && procs.some((p) => p.pid === owner.pid));
+  // Select the matching token for the detected owner mode first (avoid 401 on booted failover when polykitKey exists)
+  const primaryToken = isBootedOwner ? (ownKey || polykitKey) : (polykitKey || ownKey);
+  const fallbackToken = isBootedOwner ? polykitKey : ownKey;
+  let healthy = false;
+  if (procs.length > 0) {
+    healthy = await isBackendHealthy(cfg, primaryToken);
+    if (!healthy && fallbackToken && fallbackToken !== primaryToken) {
+      healthy = await isBackendHealthy(cfg, fallbackToken);
+    }
+  }
 
-  if (owner?.mode === 'booted' && procs.some((p) => p.pid === owner.pid)) {
+  if (isBootedOwner) {
     return { mode: 'booted', pid: owner.pid, healthy, rssGb: (procs.find((p) => p.pid === owner.pid)?.rssKb || 0) / 1048576 };
   }
   if (procs.length > 0) {
@@ -758,18 +780,38 @@ async function startGateway(cfg, upstreamTokenFile, { quiet = false } = {}) {
   if (running === null) {
     throw new Error(`ps failed after 3 attempts — cannot verify whether a gateway is already running on :${cfg.gatewayPort}; refusing to spawn (fail closed).`);
   }
-  if (running.length > 0 && (await probeGatewayHealth(cfg))) {
-    if (!quiet) console.log(`[cashclaw-metal] gateway already running on :${cfg.gatewayPort} (pid ${running[0].pid})`);
-    return running[0].pid;
-  }
+  const expectedVersion = (() => {
+    try { return String(Math.trunc(fs.statSync(cfg.paths.gatewayScript).mtimeMs)); } catch { return null; }
+  })();
+  const expectedKeyMode = upstreamTokenFile === cfg.polykitApiKeyFile ? 'polykit' : 'own';
+  // Cap shared :8090 contention when attached to PolyKit (which owns Slot 0 of --parallel 2)
+  const expectedConcurrency = expectedKeyMode === 'polykit' ? 1 : 3;
+
   if (running.length > 0) {
-    console.log(`[cashclaw-metal] stale gateway pid ${running[0].pid} on :${cfg.gatewayPort}; killing before restart`);
-    try {
-      process.kill(running[0].pid, 'SIGTERM');
-    } catch {
-      // ignore
+    const info = await probeGatewayInfo(cfg);
+    const versionOk = !expectedVersion || info.gatewayVersion === expectedVersion;
+    const keyModeOk = info.upstreamKeyMode === expectedKeyMode;
+    const concOk = info.maxConcurrentMessages === expectedConcurrency;
+    if (info.ok && versionOk && keyModeOk && concOk) {
+      if (!quiet) console.log(`[cashclaw-metal] gateway already running on :${cfg.gatewayPort} (pid ${running[0].pid}, mode=${expectedKeyMode})`);
+      return running[0].pid;
     }
-    await sleep(500);
+    const reason = !info.ok
+      ? 'unhealthy'
+      : !keyModeOk
+        ? `upstreamKeyMode drift (${info.upstreamKeyMode} -> ${expectedKeyMode})`
+        : !versionOk
+          ? `gatewayVersion drift (${info.gatewayVersion} -> ${expectedVersion})`
+          : `concurrency drift (${info.maxConcurrentMessages} -> ${expectedConcurrency})`;
+    console.log(`[cashclaw-metal] restarting gateway pid ${running[0].pid} on :${cfg.gatewayPort} (${reason})`);
+    for (const p of running) {
+      try {
+        process.kill(p.pid, 'SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    await sleep(600);
   }
   const args = [
     cfg.paths.gatewayScript,
@@ -778,6 +820,8 @@ async function startGateway(cfg, upstreamTokenFile, { quiet = false } = {}) {
     '--backend-port', String(cfg.backendPort),
     '--api-key-file', cfg.apiKeyFile,
     '--upstream-api-key-file', upstreamTokenFile,
+    '--upstream-key-mode', expectedKeyMode,
+    '--max-concurrent-messages', String(expectedConcurrency),
     '--pause-file', cfg.paths.pauseFile,
     '--start-lock-file', cfg.paths.startLock,
     '--state-dir', cfg.stateDir,
@@ -797,6 +841,89 @@ async function startGateway(cfg, upstreamTokenFile, { quiet = false } = {}) {
   );
 }
 
+async function killAppProcessTree(cfg) {
+  const appPgid = readPidFile(cfg.paths.appPgid);
+  killPidFile(cfg, cfg.paths.appPid, 'app', /local-app-runner\.mjs\b/);
+  const runners = listProcsByRegex(new RegExp(`local-app-runner\\.mjs\\b.*--port\\s+${cfg.appPort}\\b`)) || [];
+  for (const r of runners) {
+    try {
+      process.kill(r.pid, 'SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+  let verifiedPgid = null;
+  if (appPgid && appPgid > 1) {
+    try {
+      const pgidCmds = execFileSync('ps', ['-g', String(appPgid), '-o', 'command='], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (/opennextjs-cloudflare|wrangler|workerd|@esbuild/i.test(pgidCmds)) {
+        verifiedPgid = appPgid;
+      }
+    } catch {
+      // process group already gone
+    }
+  }
+  if (verifiedPgid) {
+    try {
+      process.kill(-verifiedPgid, 'SIGTERM');
+      console.log(`[cashclaw-metal] signaled app process group -${verifiedPgid}`);
+    } catch {
+      // already exited
+    }
+  }
+  // Wait up to 3s for graceful shutdown of wrangler/workerd/esbuild grandchildren
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const alivePgid = verifiedPgid && isPidAlive(verifiedPgid);
+    const aliveListeners = listenersOnPort(cfg.appPort).length > 0;
+    if (!alivePgid && !aliveListeners) break;
+    await sleep(250);
+  }
+  if (verifiedPgid) {
+    try {
+      process.kill(-verifiedPgid, 'SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+  if (appPgid) {
+    try {
+      fs.unlinkSync(cfg.paths.appPgid);
+    } catch {
+      // ignore
+    }
+  }
+  // Identity-scoped orphan sweep: reap any remaining opennextjs-cloudflare / wrangler / workerd / esbuild
+  // belonging specifically to THIS repoRoot (anchored so sibling dirs like repoRoot-v2 are untouched).
+  const repoEscaped = cfg.repoRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const orphans =
+    listProcsByRegex(new RegExp(`${repoEscaped}(?:/|\\s|$).*(opennextjs-cloudflare|wrangler|workerd|@esbuild)`, 'i')) || [];
+  for (const p of orphans) {
+    try {
+      process.kill(p.pid, 'SIGTERM');
+      console.log(`[cashclaw-metal] reaped orphan app-plane process (pid ${p.pid})`);
+    } catch {
+      // ignore
+    }
+  }
+  if (orphans.length > 0) {
+    await sleep(500);
+    for (const p of orphans) {
+      if (isPidAlive(p.pid)) {
+        try {
+          process.kill(p.pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
 async function startApp(cfg, { quiet = false } = {}) {
   const workerJs = path.join(cfg.repoRoot, '.open-next', 'worker.js');
   if (!fs.existsSync(workerJs)) {
@@ -809,6 +936,10 @@ async function startApp(cfg, { quiet = false } = {}) {
   if (running.length > 0 && (await probeAppHealth(cfg))) {
     if (!quiet) console.log(`[cashclaw-metal] app already running on :${cfg.appPort} (pid ${running[0].pid})`);
     return running[0].pid;
+  }
+  if (running.length > 0) {
+    console.log(`[cashclaw-metal] unhealthy app runner(s) detected on :${cfg.appPort}; reaping process tree before restart`);
+    await killAppProcessTree(cfg);
   }
   const args = [
     cfg.paths.appRunner,
@@ -972,6 +1103,8 @@ async function cmdSupervise(cfg) {
           await startApp(cfg, { quiet: true });
           if (stopping) continue;
           await startTicker(cfg, { quiet: true });
+          if (stopping) continue;
+          await cmdHud(cfg, { quiet: true });
         }
       } catch (err) {
         console.error(`[cashclaw-metal] supervise iteration failed: ${err?.message || err}`);
@@ -1068,14 +1201,9 @@ async function cmdStop(cfg) {
   }
 
   killPidFile(cfg, cfg.paths.tickerPid, 'ticker', /local-cron-ticker\.mjs\b/);
-  killPidFile(cfg, cfg.paths.appPid, 'app', /local-app-runner\.mjs\b/);
+  await killAppProcessTree(cfg);
 
-  // Orphan sweep: `wrangler dev` spawns workerd as a grandchild; if the runner died
-  // before forwarding SIGTERM, workerd keeps :8787.
-  // Finding 6: gate the sweep on IDENTITY — only kill listeners whose command line
-  // belongs to the app plane (local-app-runner / opennext preview / workerd). An
-  // unrelated dev server that happens to bind :8787 must survive.
-  await sleep(500);
+  // Final identity-gated listener check on :8787 (non-app-plane servers survive).
   for (const pid of listenersOnPort(cfg.appPort)) {
     let command = '';
     try {
@@ -1271,7 +1399,7 @@ async function cmdStatus(cfg, opts = {}) {
   for (const line of fmtStatusLines(s)) console.log(line);
 }
 
-async function cmdHud(cfg) {
+async function cmdHud(cfg, { quiet = false } = {}) {
   const s = await collectStatus(cfg);
   const b = s.backend;
   const g = s.gateway;
@@ -1285,7 +1413,7 @@ async function cmdHud(cfg) {
     '',
   ].join('\n');
   writeSecureFile(cfg.paths.hud, text);
-  console.log(text.trimEnd());
+  if (!quiet) console.log(text.trimEnd());
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,6 +1503,8 @@ async function cmdDoctor(cfg, opts = {}) {
   add('d1-local', d1.ok && d1.leasesTable, d1.ok ? `${d1.tables} tables, leases ${d1.leaseRows} rows` : d1.error || 'missing', d1.ok ? 'fail' : 'warn');
 
   add('api-key', fs.existsSync(cfg.apiKeyFile), cfg.apiKeyFile, 'warn');
+  const deskCheck = verifyDeskSettings(cfg);
+  add('desk-settings', deskCheck.ok, deskCheck.detail, 'fail');
   add('repo-root', Boolean(cfg.repoRoot) && fs.existsSync(path.join(cfg.repoRoot, 'wrangler.jsonc')), cfg.repoRoot);
 
   const fails = checks.filter((c) => !c.ok && c.level === 'fail');
@@ -1451,6 +1581,119 @@ function installKit(cfg) {
   return { ok, skipped: false };
 }
 
+/**
+ * Converge isolated desk `<dataHome>/claude-config/settings.json` so EVERY hook
+ * declared in `kits/cashclaw/hooks/hooks.json` (especially `cc-data-home-guard.cjs`)
+ * AND the local gateway env (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
+ * `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=85`, `NO_PROXY`, `CASHCLAW_STATE_DIR`,
+ * `LIVE_TRADING_ENABLED=false`) + `statusLine` are atomically synced (0600).
+ */
+function syncDeskSettings(cfg, token) {
+  const claudeHome = path.join(cfg.dataHome, 'claude-config');
+  const hooksDstDir = path.join(claudeHome, 'hooks');
+  ensureSecureDir(claudeHome);
+  ensureSecureDir(hooksDstDir);
+
+  const hooksSrcDir = path.join(kitDirFor(cfg), 'hooks');
+  if (fs.existsSync(hooksSrcDir)) {
+    for (const entry of fs.readdirSync(hooksSrcDir)) {
+      if (!entry.endsWith('.cjs')) continue;
+      fs.copyFileSync(path.join(hooksSrcDir, entry), path.join(hooksDstDir, entry));
+      fs.chmodSync(path.join(hooksDstDir, entry), 0o700);
+    }
+  }
+
+  const settingsPath = path.join(claudeHome, 'settings.json');
+  let settings = {};
+  try {
+    settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    if (!settings || typeof settings !== 'object') settings = {};
+  } catch {
+    settings = {};
+  }
+
+  // Canonical hooks from kits/cashclaw/hooks/hooks.json (single source of truth)
+  const hooksManifestPath = path.join(hooksSrcDir, 'hooks.json');
+  if (fs.existsSync(hooksManifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(hooksManifestPath, 'utf8'));
+    const converted = {};
+    const nodeBin = process.execPath;
+    for (const [eventName, groups] of Object.entries(manifest.hooks || {})) {
+      converted[eventName] = (groups || []).map((g) => ({
+        matcher: g.matcher,
+        hooks: (g.hooks || []).map((h) => {
+          const resolvedArgs = (h.args || []).map((a) =>
+            String(a).replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, claudeHome),
+          );
+          const cmd =
+            h.command === 'node' && resolvedArgs.length > 0
+              ? `"${nodeBin}" ${resolvedArgs.map((a) => `"${a}"`).join(' ')}`
+              : [h.command, ...resolvedArgs].join(' ');
+          return { type: h.type || 'command', command: cmd };
+        }),
+      }));
+    }
+    settings.hooks = converted;
+  }
+
+  const prevEnv = settings.env && typeof settings.env === 'object' ? settings.env : {};
+  settings.env = {
+    ...prevEnv,
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${cfg.gatewayPort}`,
+    ANTHROPIC_AUTH_TOKEN: token,
+    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '85',
+    NO_PROXY: '127.0.0.1,localhost',
+    CASHCLAW_STATE_DIR: cfg.stateDir,
+    LIVE_TRADING_ENABLED: 'false',
+  };
+
+  if (fs.existsSync(cfg.paths.statuslineScript)) {
+    settings.statusLine = {
+      type: 'command',
+      command: `/bin/sh "${cfg.paths.statuslineScript}"`,
+    };
+  }
+
+  writeSecureFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+  return { ok: true, settingsPath };
+}
+
+function verifyDeskSettings(cfg) {
+  const claudeHome = path.join(cfg.dataHome, 'claude-config');
+  const settingsPath = path.join(claudeHome, 'settings.json');
+  if (!fs.existsSync(settingsPath)) {
+    return { ok: false, detail: `missing ${settingsPath} (run cashclaw-metal setup)` };
+  }
+  let settings;
+  try {
+    settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  } catch (err) {
+    return { ok: false, detail: `invalid JSON in ${settingsPath}: ${err?.message || err}` };
+  }
+  const missing = [];
+  const rawHooks = JSON.stringify(settings.hooks || {});
+  for (const requiredHook of [
+    'cc-paper-only-guard.cjs',
+    'cc-metal-relay.cjs',
+    'cc-context-firewall.cjs',
+    'cc-data-home-guard.cjs',
+    'cc-quality-linter.cjs',
+    'cc-session-brief.cjs',
+  ]) {
+    if (!rawHooks.includes(requiredHook)) missing.push(`hook:${requiredHook}`);
+    if (!fs.existsSync(path.join(claudeHome, 'hooks', requiredHook))) missing.push(`file:${requiredHook}`);
+  }
+  const env = settings.env || {};
+  const expectedUrl = `http://127.0.0.1:${cfg.gatewayPort}`;
+  if (env.ANTHROPIC_BASE_URL !== expectedUrl) missing.push(`env:ANTHROPIC_BASE_URL!=${expectedUrl}`);
+  if (!env.ANTHROPIC_AUTH_TOKEN) missing.push('env:ANTHROPIC_AUTH_TOKEN');
+  if (!env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE) missing.push('env:CLAUDE_AUTOCOMPACT_PCT_OVERRIDE');
+  if (missing.length > 0) {
+    return { ok: false, detail: `drift detected (${missing.join(', ')}) — run cashclaw-metal setup` };
+  }
+  return { ok: true, detail: `synced (${expectedUrl}, autocompact=${env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE}%, all guards active)` };
+}
+
 function cmdSetup(cfg) {
   ensureSecureDir(cfg.dataHome);
   ensureSecureDir(cfg.stateDir);
@@ -1460,6 +1703,7 @@ function cmdSetup(cfg) {
   ensureGitExcludeNeverIndex(cfg.repoRoot);
   const token = ensureApiKey(cfg);
   const kit = installKit(cfg);
+  const desk = syncDeskSettings(cfg, token);
   const launchd = installLaunchAgent(cfg);
   console.log('[cashclaw-metal] setup complete');
   console.log(`  data home : ${cfg.dataHome} (0700)`);
@@ -1468,6 +1712,7 @@ function cmdSetup(cfg) {
   console.log(
     `  kit       : ${kit.skipped ? 'SKIPPED (see warning above)' : kit.ok ? 'installed' : 'FAILED'} -> ${path.join(cfg.dataHome, 'claude-config')}`,
   );
+  console.log(`  desk cfg  : ${desk.ok ? 'synced (0600, gateway + autocompact + all guards)' : 'FAILED'} -> ${desk.settingsPath}`);
   console.log(
     `  launchd   : ${launchd.skipped ? 'SKIPPED (template missing)' : launchd.ok ? `${LAUNCHD_LABEL} loaded (24/7 KeepAlive)` : 'FAILED (see warning above)'}`,
   );

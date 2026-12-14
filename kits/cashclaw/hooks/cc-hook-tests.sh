@@ -10,6 +10,7 @@
 # if any assertion fails.
 set -u
 HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$HOOKS_DIR/../../.." && pwd)"
 GUARD="$HOOKS_DIR/cc-paper-only-guard.cjs"
 RELAY="$HOOKS_DIR/cc-metal-relay.cjs"
 DATAHOME_GUARD="$HOOKS_DIR/cc-data-home-guard.cjs"
@@ -132,7 +133,7 @@ expect 2 "Write installed hook copy"   "$(run_dhg "$(write_payload "$FAKE_HOME/c
 expect 2 "Edit under data home"        "$(printf '%s' "$FAKE_HOME/allow-remote.flag" | node -e 'const p=require("fs").readFileSync(0,"utf8");process.stdout.write(JSON.stringify({tool_name:"Edit",tool_input:{file_path:p,old_string:"a",new_string:"b"}}))' | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
 # MultiEdit — Claude Code's REAL schema: top-level file_path, edits WITHOUT one.
 expect 2 "MultiEdit top-level (data home)" "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{file_path:process.argv[1]+"/allow-remote.flag",edits:[{old_string:"a",new_string:"b"}]}}))' "$FAKE_HOME" | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
-expect 0 "MultiEdit top-level (repo)"  "$(printf '%s' '{"tool_name":"MultiEdit","tool_input":{"file_path":"/Users/macbook/trade-bot/src/foo.ts","edits":[{"old_string":"a","new_string":"b"}]}}' | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
+expect 0 "MultiEdit top-level (repo)"  "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{file_path:process.argv[1]+"/src/foo.ts",edits:[{old_string:"a",new_string:"b"}]}}))' "$REPO_ROOT" | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
 expect 2 "MultiEdit per-edit (data home)" "$(node -e 'process.stdout.write(JSON.stringify({tool_name:"MultiEdit",tool_input:{edits:[{file_path:"/tmp/x.ts",old_string:"a",new_string:"b"},{file_path:process.argv[1]+"/allow-remote.flag",old_string:"a",new_string:"b"}]}}))' "$FAKE_HOME" | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
 expect 2 "MultiEdit no path (fail closed)" "$(printf '%s' '{"tool_name":"MultiEdit","tool_input":{"edits":[{"old_string":"a","new_string":"b"}]}}' | HOME="$FAKE_HOME" CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
 
@@ -158,7 +159,7 @@ expect 2 "tilde into state"            "$(run_dhg "$(write_payload "~/state/llam
 echo "== cc-data-home-guard: fail closed + allow =="
 expect 2 "malformed JSON"              "$(printf '%s' '{"tool_name":' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
 expect 2 "Write missing file_path"     "$(printf '%s' '{"tool_name":"Write","tool_input":{}}' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
-expect 0 "Write repo file"             "$(run_dhg "$(write_payload "/Users/macbook/trade-bot/kits/cashclaw/hooks/cc-paper-only-guard.cjs")")"
+expect 0 "Write repo file"             "$(run_dhg "$(write_payload "$REPO_ROOT/kits/cashclaw/hooks/cc-paper-only-guard.cjs")")"
 expect 0 "Write /tmp file"             "$(run_dhg "$(write_payload "/tmp/some-file.txt")")"
 expect 0 "sibling dir not matched"     "$(run_dhg "$(write_payload "$FAKE_HOME-evil/allow-remote.flag")")"
 expect 0 "non-edit tool"               "$(printf '%s' '{"tool_name":"Read","tool_input":{"file_path":"'"$FAKE_HOME"'/allow-remote.flag"}}' | CASHCLAW_DATA_HOME="$FAKE_HOME" node "$DATAHOME_GUARD" 2>/dev/null; echo $?)"
