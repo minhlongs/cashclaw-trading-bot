@@ -141,3 +141,15 @@ test('cc-statusline.sh renders fallback, fresh HUD, and STALE / GW STALE detecti
     fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });
+
+test('cashclaw-metal defaults to Terminal-Only (0 local :8787 web server unless --with-app) and supports hud --watch', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'cashclaw-metal.mjs'), 'utf8');
+  assert.match(src, /function isAppPlaneEnabled\(opts = \{\}\)/);
+  assert.match(src, /if \(withApp\)\s*\{\s*await startApp\(cfg\);/);
+  assert.match(src, /if \(isAppPlaneEnabled\(\)\)\s*\{\s*await startApp\(cfg, \{ quiet: true \}\);/);
+  assert.match(src, /withApp: rest\.includes\('--with-app'\)/);
+  assert.match(src, /watch: rest\.includes\('--watch'\)/);
+  assert.match(src, /appTag = s\.app\.up \? 'up' : isAppPlaneEnabled\(\) \? 'dn' : 'off'/);
+  assert.match(src, /process\.stdin\.removeListener\('data', onData\)/);
+  assert.match(src, /finally\s*\{\s*restoreTty\(\);/);
+});

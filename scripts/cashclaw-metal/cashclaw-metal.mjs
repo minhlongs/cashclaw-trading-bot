@@ -1023,6 +1023,10 @@ async function startTicker(cfg, { quiet = false } = {}) {
   return child.pid;
 }
 
+function isAppPlaneEnabled(opts = {}) {
+  return Boolean(opts.withApp || process.env.CASHCLAW_WITH_APP === '1');
+}
+
 async function cmdStart(cfg, opts = {}) {
   ensureSecureDir(cfg.dataHome);
   ensureSecureDir(cfg.stateDir);
@@ -1057,10 +1061,19 @@ async function cmdStart(cfg, opts = {}) {
     }
 
     const upstreamTokenFile = upstreamTokenFileFor(cfg, backend.mode === 'down' ? 'booted' : backend.mode);
+    const withApp = isAppPlaneEnabled(opts);
     await startGateway(cfg, upstreamTokenFile);
-    await startApp(cfg);
+    if (withApp) {
+      await startApp(cfg);
+    }
     await startTicker(cfg);
-    console.log('[cashclaw-metal] stack up: gateway :%d -> backend :%d (%s) | app :%d | ticker 300s', cfg.gatewayPort, cfg.backendPort, backend.mode, cfg.appPort);
+    console.log(
+      '[cashclaw-metal] stack up: gateway :%d -> backend :%d (%s) | app %s | ticker 300s',
+      cfg.gatewayPort,
+      cfg.backendPort,
+      backend.mode,
+      withApp ? `:${cfg.appPort}` : 'off (terminal-only)',
+    );
     // Reboot-proofing: if the launchd agent is installed, make sure it is loaded
     // (no-op when already loaded). The supervise loop it runs is idempotent.
     ensureLaunchAgentLoaded(cfg);
@@ -1107,8 +1120,10 @@ async function cmdSupervise(cfg) {
           const upstreamTokenFile = upstreamTokenFileFor(cfg, mode);
           await startGateway(cfg, upstreamTokenFile, { quiet: true });
           if (stopping) continue;
-          await startApp(cfg, { quiet: true });
-          if (stopping) continue;
+          if (isAppPlaneEnabled()) {
+            await startApp(cfg, { quiet: true });
+            if (stopping) continue;
+          }
           await startTicker(cfg, { quiet: true });
           if (stopping) continue;
           await cmdHud(cfg, { quiet: true });
@@ -1406,21 +1421,68 @@ async function cmdStatus(cfg, opts = {}) {
   for (const line of fmtStatusLines(s)) console.log(line);
 }
 
-async function cmdHud(cfg, { quiet = false } = {}) {
+async function renderHudFrame(cfg) {
   const s = await collectStatus(cfg);
   const b = s.backend;
   const g = s.gateway;
   const t = s.ticker;
   const hb = t.heartbeat || {};
   const ageSec = hb.lastTickMs ? Math.round((Date.now() - hb.lastTickMs) / 1000) : null;
+  const appTag = s.app.up ? 'up' : isAppPlaneEnabled() ? 'dn' : 'off';
   const text = [
-    `cashclaw ${g.up ? 'GW:up' : 'GW:dn'} ${b.mode === 'attached' ? 'LLM:attach' : b.mode === 'booted' ? 'LLM:own' : 'LLM:dn'} app:${s.app.up ? 'up' : 'dn'} tick:${t.alive ? (ageSec != null ? `${ageSec}s` : 'idle') : 'dn'} d1:${s.d1.ok ? 'ok' : 'no'}`,
+    `cashclaw ${g.up ? 'GW:up' : 'GW:dn'} ${b.mode === 'attached' ? 'LLM:attach' : b.mode === 'booted' ? 'LLM:own' : 'LLM:dn'} app:${appTag} tick:${t.alive ? (ageSec != null ? `${ageSec}s` : 'idle') : 'dn'} d1:${s.d1.ok ? 'ok' : 'no'}`,
     '',
     ...fmtStatusLines(s),
     '',
   ].join('\n');
   writeSecureFile(cfg.paths.hud, text);
-  if (!quiet) console.log(text.trimEnd());
+  return text;
+}
+
+async function cmdHud(cfg, { quiet = false, watch = false } = {}) {
+  if (!watch) {
+    const text = await renderHudFrame(cfg);
+    if (!quiet) console.log(text.trimEnd());
+    return;
+  }
+  let stopped = false;
+  const restoreTty = () => {
+    if (process.stdin.isTTY) {
+      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
+    }
+  };
+  const stop = () => {
+    stopped = true;
+    restoreTty();
+  };
+  const onData = (chunk) => {
+    const key = chunk.toString('utf8');
+    if (key === 'q' || key === 'Q' || key === '\u0003') stop();
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  if (process.stdin.isTTY) {
+    try {
+      process.stdin.setRawMode(true);
+      process.stdin.resume();
+      process.stdin.on('data', onData);
+    } catch { /* non-fatal */ }
+  }
+  try {
+    while (!stopped) {
+      const text = await renderHudFrame(cfg);
+      process.stdout.write(`\x1b[2J\x1b[H=== CASHCLAW TERMINAL COCKPIT (Terminal-Only, 0 web server) ===\n${text}[q] quit | refreshes every 3s\n`);
+      for (let i = 0; i < 30 && !stopped; i++) await sleep(100);
+    }
+  } finally {
+    restoreTty();
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+    if (process.stdin.isTTY) {
+      process.stdin.removeListener('data', onData);
+      process.stdin.pause();
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1894,6 +1956,8 @@ async function main() {
   const opts = {
     json: rest.includes('--json'),
     backendOnly: rest.includes('--backend-only'),
+    withApp: rest.includes('--with-app'),
+    watch: rest.includes('--watch'),
     restart: rest.includes('--restart'),
     runs: optVal('runs'),
     maxTokens: optVal('max-tokens'),
@@ -1922,7 +1986,7 @@ async function main() {
       await cmdStatus(cfg, opts);
       break;
     case 'hud':
-      await cmdHud(cfg);
+      await cmdHud(cfg, opts);
       break;
     case 'd1':
       cmdD1(cfg, rest.find((a) => !a.startsWith('--')));
