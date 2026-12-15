@@ -14,6 +14,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -525,6 +526,9 @@ async function main() {
   const gatewayPort = Number(args['gateway-port'] || process.env.CASHCLAW_GATEWAY_PORT || 8093);
   const apiKeyFile = args['api-key-file'] || path.join(path.dirname(stateDir), 'api-key.secret');
   const pauseFile = path.join(stateDir, 'pause.flag');
+  const globalKillFile = path.resolve(
+    process.env.QUANTKIT_KILL_ALL_FLAG || path.join(os.homedir(), '.local', 'share', 'quantkit', 'KILL_ALL.flag'),
+  );
   const hbFile = path.join(stateDir, 'ticker-heartbeat.json');
   const stateFile = path.join(stateDir, 'binh-phap-positions.json');
   const telemetryFile = path.join(stateDir, 'binh-phap-telemetry.json');
@@ -577,7 +581,7 @@ async function main() {
 
   while (!stopping) {
     let advisorSnapshot = null;
-    if (fs.existsSync(pauseFile)) {
+    if (fs.existsSync(pauseFile) || fs.existsSync(globalKillFile)) {
       hb.lastStatus = 'paused';
       writeJsonAtomic(hbFile, hb);
     } else {
