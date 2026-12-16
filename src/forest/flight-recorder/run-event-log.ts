@@ -113,6 +113,12 @@ const INSERT_RUN_EVENT_SQL = `INSERT INTO execution_run_events
   (run_id, seq, schema_version, bot_id, source_runtime, event_type, ts_ms, causation_id, payload_json, prev_hash, event_hash)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
+const RUN_SUMMARY_SELECT = `SELECT e.run_id, e.bot_id, e.source_runtime, COUNT(*) AS event_count,
+  MIN(e.ts_ms) AS started_at_ms, MAX(e.ts_ms) AS last_event_at_ms,
+  (SELECT e2.event_type FROM execution_run_events e2 WHERE e2.run_id = e.run_id ORDER BY e2.seq DESC LIMIT 1) AS last_event_type,
+  (SELECT e3.event_hash FROM execution_run_events e3 WHERE e3.run_id = e.run_id ORDER BY e3.seq DESC LIMIT 1) AS tail_hash
+  FROM execution_run_events e`;
+
 export class D1RunEventStore {
   private readonly db: D1Database;
 
@@ -135,55 +141,40 @@ export class D1RunEventStore {
     return events.length;
   }
 
-  public async loadRunEvents(runId: string): Promise<readonly RunEvent[]> {
-    const res = await this.db
-      .prepare('SELECT * FROM execution_run_events WHERE run_id = ? ORDER BY seq ASC')
-      .bind(runId)
-      .all<RawRunEventRow>();
-    const rows = res.results ?? [];
-    return rows.map((row) =>
+  public async loadRunEvents(runId: string, userId?: string): Promise<readonly RunEvent[]> {
+    const res = userId
+      ? await this.db
+          .prepare('SELECT e.* FROM execution_run_events e INNER JOIN bots b ON b.id = e.bot_id WHERE e.run_id = ? AND b.user_id = ? ORDER BY e.seq ASC')
+          .bind(runId, userId)
+          .all<RawRunEventRow>()
+      : await this.db
+          .prepare('SELECT * FROM execution_run_events WHERE run_id = ? ORDER BY seq ASC')
+          .bind(runId)
+          .all<RawRunEventRow>();
+    return (res.results ?? []).map((row) =>
       RunEventSchema.parse({
-        schemaVersion: row.schema_version,
-        runId: row.run_id,
-        seq: row.seq,
-        botId: row.bot_id,
-        sourceRuntime: row.source_runtime,
-        eventType: row.event_type,
-        tsMs: row.ts_ms,
-        causationId: row.causation_id,
-        payload: JSON.parse(row.payload_json) as Record<string, unknown>,
-        prevHash: row.prev_hash,
-        eventHash: row.event_hash,
+        schemaVersion: row.schema_version, runId: row.run_id, seq: row.seq, botId: row.bot_id,
+        sourceRuntime: row.source_runtime, eventType: row.event_type, tsMs: row.ts_ms,
+        causationId: row.causation_id, payload: JSON.parse(row.payload_json) as Record<string, unknown>,
+        prevHash: row.prev_hash, eventHash: row.event_hash,
       }),
     );
   }
 
-  public async listRecentRuns(limit = 20): Promise<readonly RunSummaryRecord[]> {
+  public async listRecentRuns(limit = 20, userId?: string): Promise<readonly RunSummaryRecord[]> {
     const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.trunc(limit))) : 20;
-    const res = await this.db
-      .prepare(
-        `SELECT e.run_id, e.bot_id, e.source_runtime,
-                COUNT(*) AS event_count,
-                MIN(e.ts_ms) AS started_at_ms,
-                MAX(e.ts_ms) AS last_event_at_ms,
-                (SELECT e2.event_type FROM execution_run_events e2 WHERE e2.run_id = e.run_id ORDER BY e2.seq DESC LIMIT 1) AS last_event_type,
-                (SELECT e3.event_hash FROM execution_run_events e3 WHERE e3.run_id = e.run_id ORDER BY e3.seq DESC LIMIT 1) AS tail_hash
-         FROM execution_run_events e
-         GROUP BY e.run_id, e.bot_id, e.source_runtime
-         ORDER BY last_event_at_ms DESC
-         LIMIT ?`,
-      )
-      .bind(safeLimit)
-      .all<RawRunSummaryRow>();
+    const stmt = userId
+      ? this.db
+          .prepare(`${RUN_SUMMARY_SELECT} INNER JOIN bots b ON b.id = e.bot_id WHERE b.user_id = ? GROUP BY e.run_id, e.bot_id, e.source_runtime ORDER BY last_event_at_ms DESC LIMIT ?`)
+          .bind(userId, safeLimit)
+      : this.db
+          .prepare(`${RUN_SUMMARY_SELECT} GROUP BY e.run_id, e.bot_id, e.source_runtime ORDER BY last_event_at_ms DESC LIMIT ?`)
+          .bind(safeLimit);
+    const res = await stmt.all<RawRunSummaryRow>();
     return (res.results ?? []).map((r) => ({
-      runId: r.run_id,
-      botId: r.bot_id,
-      sourceRuntime: r.source_runtime as RunSourceRuntime,
-      eventCount: Number(r.event_count),
-      startedAtMs: Number(r.started_at_ms),
-      lastEventAtMs: Number(r.last_event_at_ms),
-      lastEventType: r.last_event_type,
-      tailHash: r.tail_hash,
+      runId: r.run_id, botId: r.bot_id, sourceRuntime: r.source_runtime as RunSourceRuntime,
+      eventCount: Number(r.event_count), startedAtMs: Number(r.started_at_ms),
+      lastEventAtMs: Number(r.last_event_at_ms), lastEventType: r.last_event_type, tailHash: r.tail_hash,
     }));
   }
 }

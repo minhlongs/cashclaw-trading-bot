@@ -40,12 +40,17 @@ export async function GET(req: Request) {
     });
   }
 
+  const userId = req.headers.get('x-user-id')?.trim();
+  if (!userId) {
+    return NextResponse.json({ ok: false, error: 'Authentication required' }, { status: 401 });
+  }
+
   try {
     const store = new D1RunEventStore(db);
-    const runs = await store.listRecentRuns(parsed.data.limit);
+    const runs = await store.listRecentRuns(parsed.data.limit, userId);
     let selectedReplay = null;
     if (parsed.data.runId) {
-      const events = await store.loadRunEvents(parsed.data.runId);
+      const events = await store.loadRunEvents(parsed.data.runId, userId);
       selectedReplay = replayAndVerify(events);
     }
 

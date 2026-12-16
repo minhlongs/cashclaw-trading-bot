@@ -35,13 +35,14 @@ export function ExecutionParityCard() {
           setRuns(body.data.runs);
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to load parity runs');
+        if (!cancelled) setError(err instanceof Error ? err.message : t('loadError'));
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
     loadParity();
     return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (

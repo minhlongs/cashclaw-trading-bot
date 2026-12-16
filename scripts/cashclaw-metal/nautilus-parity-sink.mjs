@@ -17,7 +17,7 @@ export function canonicalJson(value) {
   if (Array.isArray(value)) {
     return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
   }
-  const keys = Object.keys(value).sort();
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
 }
 
@@ -83,11 +83,11 @@ export function createMetalRunEventSink({ runId, botId, filePath }) {
       if (seq > 0 && normalizedTs < lastTsMs) {
         throw new Error(`NON_MONOTONIC_EVENT_TS: ${normalizedTs} < ${lastTsMs}`);
       }
-      seq += 1;
+      const nextSeq = seq + 1;
       const base = {
         schemaVersion: RUN_EVENT_SCHEMA_VERSION,
         runId: String(runId),
-        seq,
+        seq: nextSeq,
         botId: String(botId),
         sourceRuntime: 'metal_daemon',
         eventType: String(eventType),
@@ -98,12 +98,13 @@ export function createMetalRunEventSink({ runId, botId, filePath }) {
       };
       const eventHash = computeMetalRunEventHash(base);
       const full = { ...base, eventHash };
-      prevHash = eventHash;
-      lastTsMs = normalizedTs;
       if (filePath) {
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
         fs.appendFileSync(filePath, `${JSON.stringify(full)}\n`, 'utf8');
       }
+      seq = nextSeq;
+      prevHash = eventHash;
+      lastTsMs = normalizedTs;
       return full;
     },
     getTailHash() {

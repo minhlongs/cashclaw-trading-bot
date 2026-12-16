@@ -79,7 +79,12 @@ describe('GET /api/execution/parity', () => {
     };
     mockCreateServerClient.mockReturnValue(fakeDb);
 
-    const res = await GET(new Request('http://localhost/api/execution/parity?limit=5&runId=run-api-1'));
+    const unauthRes = await GET(new Request('http://localhost/api/execution/parity?limit=5'));
+    expect(unauthRes.status).toBe(401);
+
+    const res = await GET(new Request('http://localhost/api/execution/parity?limit=5&runId=run-api-1', {
+      headers: { 'x-user-id': 'user-1' },
+    }));
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       ok: boolean;

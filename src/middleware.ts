@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { resolveServerSessionUser } from '@/lib/auth/session-resolver';
 
 const PROTECTED_METHODS = ['POST', 'PUT', 'DELETE', 'PATCH'];
-const PROTECTED_API_PREFIXES = ['/api/bots', '/api/settings', '/api/alpha', '/api/ops', '/api/ee'];
+const PROTECTED_API_PREFIXES = ['/api/bots', '/api/settings', '/api/alpha', '/api/ops', '/api/ee', '/api/execution'];
 const SENSITIVE_GET_PREFIXES = [
   '/api/bots',
   '/api/settings',
@@ -11,6 +11,7 @@ const SENSITIVE_GET_PREFIXES = [
   '/api/ee',
   '/api/metrics',
   '/api/killswitch-status',
+  '/api/execution',
 ];
 
 const PUBLIC_API_PREFIXES = ['/api/auth'];
