@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.cashclaw.metal</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{NODE_BIN}}</string>
+    <string>--no-warnings</string>
+    <string>{{CURRENT_ENTRY}}</string>
+    <string>supervise</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>{{DATA_HOME}}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{{USER_HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>CASHCLAW_DATA_HOME</key>
+    <string>{{DATA_HOME}}</string>
+    <key>CASHCLAW_STATE_DIR</key>
+    <string>{{STATE_DIR}}</string>
+    <key>LIVE_TRADING_ENABLED</key>
+    <string>false</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>{{STATE_DIR}}/supervise-stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>{{STATE_DIR}}/supervise-stderr.log</string>
+</dict>
+</plist>
