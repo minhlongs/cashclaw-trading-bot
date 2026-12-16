@@ -1,6 +1,6 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	"main": ".open-next/worker.js",
+	"main": "src/opennext-worker.ts",
 	"name": "cashclaw-trading-bot",
 	"compatibility_date": "2026-08-12",
 	"compatibility_flags": [

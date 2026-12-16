@@ -12,8 +12,8 @@ export class CCXTTransformer {
   async fetchTicker(_ex: string, symbol: string): Promise<CCXTTickerResult> { return fetchCCXTTicker(this.getExchange(), symbol); }
   async fetchOrderBook(_ex: string, symbol: string, depth = 20): Promise<CCXTOrderBookResult> { return fetchCCXTOrderBook(this.getExchange(), symbol, depth); }
   async fetchBalances(_ex: string): Promise<CCXTBalanceResult[]> { return fetchCCXTBalances(this.getExchange()); }
-  async placeOrder(exchange: string, request: CCXTOrderRequest): Promise<CCXTOrderResult> { return placeCCXTOrder(this.getExchange(), exchange, request); }
-  async cancelOrder(_ex: string, orderId: string, symbol: string): Promise<boolean> { return cancelCCXTOrder(this.getExchange(), orderId, symbol); }
+  async placeOrder(exchange: string, request: CCXTOrderRequest): Promise<CCXTOrderResult> { return placeCCXTOrder(this.getExchange(), exchange, request, { sandbox: this.config.sandbox }); }
+  async cancelOrder(_ex: string, orderId: string, symbol: string): Promise<boolean> { return cancelCCXTOrder(this.getExchange(), orderId, symbol, { sandbox: this.config.sandbox }); }
   async fetchOpenOrders(exchange: string, symbol?: string): Promise<CCXTOrderResult[]> { return fetchCCXTOpenOrders(this.getExchange(), exchange, symbol); }
   async fetchOrder(exchange: string, orderId: string, symbol: string): Promise<CCXTOrderResult> { return fetchCCXTOrder(this.getExchange(), exchange, orderId, symbol); }
 }

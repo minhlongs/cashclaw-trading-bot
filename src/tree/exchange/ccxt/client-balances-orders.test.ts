@@ -66,7 +66,7 @@ describe('CCXTTransformer — balances, open orders & factory', () => {
           BTC: { free: 0.2, used: 0.3, total: 0.5 },
         }),
       );
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.fetchBalances('binance');
 
       expect(result).toEqual([
@@ -82,7 +82,7 @@ describe('CCXTTransformer — balances, open orders & factory', () => {
           DOGE: { free: 0, used: 0, total: 0 },
         }),
       );
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.fetchBalances('binance');
       expect(result).toHaveLength(1);
       expect(result[0].currency).toBe('USDT');
@@ -90,14 +90,14 @@ describe('CCXTTransformer — balances, open orders & factory', () => {
 
     it('returns empty array for empty balance', async () => {
       mocks.fetchBalance.mockResolvedValueOnce(rawBalanceMap({}));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.fetchBalances('binance');
       expect(result).toEqual([]);
     });
 
     it('propagates balance fetch errors', async () => {
       mocks.fetchBalance.mockRejectedValueOnce(new Error('Auth failed'));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       await expect(client.fetchBalances('binance')).rejects.toThrow('Auth failed');
     });
   });
@@ -108,7 +108,7 @@ describe('CCXTTransformer — balances, open orders & factory', () => {
         rawOrder({ id: 'o1', status: 'open', filled: 0 }),
         rawOrder({ id: 'o2', status: 'open', filled: 0, symbol: 'ETH/USDT' }),
       ]);
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.fetchOpenOrders('binance', 'BTC/USDT');
 
       expect(result).toHaveLength(2);
@@ -121,14 +121,14 @@ describe('CCXTTransformer — balances, open orders & factory', () => {
 
     it('returns empty array when no open orders', async () => {
       mocks.fetchOpenOrders.mockResolvedValueOnce([]);
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.fetchOpenOrders('binance', 'BTC/USDT');
       expect(result).toEqual([]);
     });
 
     it('propagates fetch open orders errors', async () => {
       mocks.fetchOpenOrders.mockRejectedValueOnce(new Error('Rate limit'));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       await expect(client.fetchOpenOrders('binance', 'BTC/USDT')).rejects.toThrow('Rate limit');
     });
   });

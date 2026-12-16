@@ -1,16 +1,40 @@
 import type { Exchange as CCXTExchange, Order as CCXTOrder } from 'ccxt';
 import { createLogger } from '@/lib/logger';
 import type { CCXTOrderResult, CCXTOrderRequest } from './client-types';
+import { assertCCXTSandboxOnly } from './client-factory';
 import { mapCCXTOrder } from './client-mappers';
 
 const log = createLogger('ccxt-client');
 
-export async function placeCCXTOrder(ex: CCXTExchange, exchange: string, req: CCXTOrderRequest): Promise<CCXTOrderResult> {
+export interface CCXTOrderOpOptions {
+  sandbox?: boolean;
+}
+
+function resolveSandboxFlag(ex: CCXTExchange, options?: CCXTOrderOpOptions): boolean | undefined {
+  const exSandbox = (ex as unknown as { sandbox?: boolean }).sandbox;
+  if (exSandbox === false) return false;
+  if (typeof options?.sandbox === 'boolean') return options.sandbox;
+  return exSandbox;
+}
+
+export async function placeCCXTOrder(
+  ex: CCXTExchange,
+  exchange: string,
+  req: CCXTOrderRequest,
+  options?: CCXTOrderOpOptions,
+): Promise<CCXTOrderResult> {
+  assertCCXTSandboxOnly(resolveSandboxFlag(ex, options));
   const raw = await ex.createOrder(req.symbol, req.type, req.side, req.quantity, req.price);
   return mapCCXTOrder(raw, exchange, req);
 }
 
-export async function cancelCCXTOrder(ex: CCXTExchange, orderId: string, symbol: string): Promise<boolean> {
+export async function cancelCCXTOrder(
+  ex: CCXTExchange,
+  orderId: string,
+  symbol: string,
+  options?: CCXTOrderOpOptions,
+): Promise<boolean> {
+  assertCCXTSandboxOnly(resolveSandboxFlag(ex, options));
   try {
     await ex.cancelOrder(orderId, symbol);
     return true;

@@ -44,6 +44,7 @@ export function registerPublicStatusRoutes(app: AppType): void {
 }
 
 export function registerProtectedRoutes(app: AppType): void {
+  app.use('/internal/api/bots', authGuard());
   app.use('/internal/api/bots/*', authGuard());
   app.use('/api/killswitch/*', authGuard());
   app.use('/api/killswitch-status', authGuard());

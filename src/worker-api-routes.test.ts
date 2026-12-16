@@ -61,6 +61,16 @@ describe('worker-api supplementary tests', () => {
     expect(body.haltReason).toBe('Tenant halt');
   });
 
+  it('GET /internal/api/bots (exact path, no trailing slash) rejects missing or invalid Bearer token with 401', async () => {
+    const missingAuthRes = await app.request('/internal/api/bots', {}, makeEnv());
+    expect(missingAuthRes.status).toBe(401);
+
+    const invalidAuthRes = await app.request('/internal/api/bots', {
+      headers: { Authorization: 'Bearer wrong-token' },
+    }, makeEnv());
+    expect(invalidAuthRes.status).toBe(401);
+  });
+
   it('CORS origin handler resolves origin correctly', async () => {
     const env = makeEnv({ ALLOWED_ORIGINS: 'https://app.cashclaw.io,https://test.cashclaw.io' });
     const res1 = await app.request('/api/health', {
