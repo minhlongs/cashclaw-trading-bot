@@ -1001,3 +1001,79 @@ test('Nautilus Metal parity sink emits SHA-256 hash-chained JSONL RunEvents and 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('paper-bot-daemon queryRecentClosedTrades and formatBotTelemetryReason return accurate telemetry', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { ensureBinhPhapSchema } = await import('./binh-phap-db.mjs');
+  const { queryRecentClosedTrades, formatBotTelemetryReason } = await import('./paper-bot-daemon.mjs');
+
+  // 1. formatBotTelemetryReason: chinh_carry_2leg reports carry hurdle, never 4H breakout terrain.reason
+  const carryBelow = formatBotTelemetryReason({
+    role: 'chinh_carry_2leg',
+    sig: null,
+    terrain: { reason: '4h-breakout-waiting' },
+    ticker: { annualCarryBps: 420 },
+    cfg: { carryHurdleBps: 1500 },
+  });
+  assert.match(carryBelow, /carry=420bps < 1500bps hurdle/);
+  assert.doesNotMatch(carryBelow, /4h-breakout/);
+
+  const carryAbove = formatBotTelemetryReason({
+    role: 'chinh_carry_2leg',
+    sig: null,
+    terrain: { reason: '4h-breakout-waiting' },
+    ticker: { annualCarryBps: 1850 },
+    cfg: { carryHurdleBps: 1500 },
+  });
+  assert.match(carryAbove, /carry=1850bps >= 1500bps/);
+
+  const carryWithSig = formatBotTelemetryReason({
+    role: 'chinh_carry_2leg',
+    sig: { reason: 'UTC-8h-funding +$1.20' },
+    terrain: { reason: '4h-breakout-waiting' },
+    ticker: { annualCarryBps: 1850 },
+    cfg: { carryHurdleBps: 1500 },
+  });
+  assert.equal(carryWithSig, 'UTC-8h-funding +$1.20');
+
+  const kyHold = formatBotTelemetryReason({
+    role: 'ky_perp_2way_4h',
+    sig: null,
+    terrain: { reason: '4h-breakout-waiting' },
+    ticker: { annualCarryBps: 420 },
+    cfg: {},
+  });
+  assert.equal(kyHold, '4h-breakout-waiting');
+
+  // 2. queryRecentClosedTrades: returns latest closed trades descending, safe [] on invalid db
+  assert.deepEqual(queryRecentClosedTrades(null, 10), []);
+
+  const db = new DatabaseSync(':memory:');
+  try {
+    ensureBinhPhapSchema(db);
+    db.prepare(
+      `INSERT INTO trades (id, bot_id, pair, side, entry_price, exit_price, quantity, pnl, fee, status, opened_at, closed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', ?, ?, ?)`,
+    ).run('tr_old', 'cc-bp-a-ky-btc', 'BTC/USDT', 'buy', 60000, 61000, 0.1, 95.123, 2.5, 1000, 2000, 2000);
+    db.prepare(
+      `INSERT INTO trades (id, bot_id, pair, side, entry_price, exit_price, quantity, pnl, fee, status, opened_at, closed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', ?, ?, ?)`,
+    ).run('tr_new', 'cc-bp-a-chinh-sol', 'SOL/USDT', 'sell', 150, 145, 10, 48.5, 1.5, 3000, 5000, 5000);
+    db.prepare(
+      `INSERT INTO trades (id, bot_id, pair, side, entry_price, exit_price, quantity, pnl, fee, status, opened_at, closed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, NULL, ?)`,
+    ).run('tr_open', 'cc-bp-a-ky-btc', 'BTC/USDT', 'buy', 62000, null, 0.1, 0, 1.0, 6000, 6000);
+
+    const closed = queryRecentClosedTrades(db, 10);
+    assert.equal(closed.length, 2);
+    assert.equal(closed[0].id, 'tr_new');
+    assert.equal(closed[0].symbol, 'SOL/USDT');
+    assert.equal(closed[0].pnlUsd, 48.5);
+    assert.equal(closed[0].closedAtMs, 5000);
+    assert.equal(closed[1].id, 'tr_old');
+    assert.equal(closed[1].pnlUsd, 95.12);
+  } finally {
+    db.close();
+  }
+});
+
