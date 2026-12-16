@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CapitalProtectionEngine, makeStressContext, makeStressOrder } from './index';
 import {
   evaluateTradingStateGate,
   StrategyCommandRateLimiter,
@@ -128,5 +129,28 @@ describe('StrategyCommandRateLimiter', () => {
     expect(valid.consume('   ', 'SUBMIT', 1_000).reason).toBe('INVALID_STRATEGY_ID');
     expect(valid.consume('strat-a', 'SUBMIT', -5).reason).toBe('INVALID_TIMESTAMP');
     expect(valid.consume('strat-a', 'SUBMIT', Number.POSITIVE_INFINITY).reason).toBe('INVALID_TIMESTAMP');
+  });
+});
+
+describe('CapitalProtectionEngine tradingState and rate-limit integration', () => {
+  it('enforces kill-switch precedence over depleted rate-limiter and halts evaluateTick on HALTED', () => {
+    const engine = new CapitalProtectionEngine();
+    const ctx = makeStressContext();
+    const ord = makeStressOrder({ reduceOnly: false });
+    engine.setCommandRateLimits({ maxTokens: 1, refillPerSec: 0.1 });
+    expect(engine.evaluatePreTrade(ord, ctx).allowed).toBe(true);
+    expect(engine.evaluatePreTrade(ord, ctx).controlId).toBe(16);
+
+    engine.setGlobalKillSwitch(true, 'HALT_ONLY');
+    const ksRes = engine.evaluatePreTrade(ord, ctx);
+    expect(ksRes.allowed).toBe(false);
+    expect(ksRes.posture).toBe('HALT_ONLY');
+    expect(ksRes.action).toBe('GLOBAL_KILL_SWITCH');
+
+    engine.setGlobalKillSwitch(false);
+    engine.setTradingState('HALTED');
+    const tickRes = engine.evaluateTick(ctx);
+    expect(tickRes.allowed).toBe(false);
+    expect(tickRes.action).toBe('EMERGENCY_HALT');
   });
 });

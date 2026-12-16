@@ -57,6 +57,11 @@ export class CapitalProtectionEngine {
     }
     const hardGate = evaluateNonBypassableSystemGates(context, this.state, this.config);
     if (hardGate) return hardGate;
+    if (this.tradingState === 'HALTED') {
+      return buildProtectionDecision({
+        allowed: false, action: 'EMERGENCY_HALT', posture: 'HALT_ONLY', controlId: 15, reason: 'TRADING_STATE_HALTED',
+      });
+    }
 
     const overrideRes = resolveAuditedOverrideOwner(context, this.state, this.config);
     if (overrideRes.rejectedDecision) return overrideRes.rejectedDecision;
@@ -78,13 +83,13 @@ export class CapitalProtectionEngine {
   }
 
   public evaluatePreTrade(order: PreTradeOrderCandidate, context: ProtectionTickContext): ProtectionDecision {
-    const stateOrRateBlock = evaluatePreTradeTradingStateAndRate(this.tradingState, this.rateLimiter, order, context.nowMs);
-    if (stateOrRateBlock) return stateOrRateBlock;
     if (this.state.globalKillSwitchActive) {
       return evaluateGlobalKillSwitchGate(context, this.state, this.config, order);
     }
     const hardGate = evaluateNonBypassableSystemGates(context, this.state, this.config);
     if (hardGate) return hardGate;
+    const stateOrRateBlock = evaluatePreTradeTradingStateAndRate(this.tradingState, this.rateLimiter, order, context.nowMs);
+    if (stateOrRateBlock) return stateOrRateBlock;
 
     const numericCheck = evaluateOrderNumericAndNotional(
       order,
@@ -172,14 +177,8 @@ export class CapitalProtectionEngine {
     return true;
   }
 
-  public setTradingState(state: TradingState): void {
-    this.tradingState = state;
-  }
-
-  public getTradingState(): TradingState {
-    return this.tradingState;
-  }
-
+  public setTradingState(state: TradingState): void { this.tradingState = state; }
+  public getTradingState(): TradingState { return this.tradingState; }
   public setCommandRateLimits(config: RateLimitConfig | CommandRateLimitMap | null): void {
     this.rateLimiter = config ? new StrategyCommandRateLimiter(config) : null;
   }

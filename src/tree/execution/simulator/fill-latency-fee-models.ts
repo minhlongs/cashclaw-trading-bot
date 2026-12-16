@@ -98,37 +98,35 @@ export class SeededFillModel implements FillModel {
 
     const levels = request.side === 'BUY' ? request.bar.l2Asks : request.bar.l2Bids;
     if (levels && levels.length > 0) {
-      const l2Side = request.side === 'BUY' ? 'buy' : 'sell';
-      const result = calculateOrderBookExecution(
-        l2Side,
-        request.quantity,
-        levels,
-        request.referencePrice,
-      );
-      return {
-        executedPrice: result.executedPrice,
-        slippageBps: result.slippageBps,
-      };
+      const eligible = request.limitPrice === undefined
+        ? levels
+        : levels.filter((lvl) => (request.side === 'BUY' ? lvl.price <= request.limitPrice! : lvl.price >= request.limitPrice!));
+      if (eligible.length > 0) {
+        const l2Side = request.side === 'BUY' ? 'buy' : 'sell';
+        const result = calculateOrderBookExecution(l2Side, request.quantity, eligible, request.referencePrice);
+        const clamped = clampToLimit(result.executedPrice, request.side, request.limitPrice);
+        return {
+          executedPrice: clamped,
+          slippageBps: (Math.abs(clamped - request.referencePrice) / request.referencePrice) * 10_000,
+        };
+      }
     }
 
-    const applySlippage =
-      this.defaultSlippageBps > 0
-      && this.probSlippage > 0
+    const applySlippage = this.defaultSlippageBps > 0 && this.probSlippage > 0
       && (this.probSlippage >= 1 || this.prng.nextUnit() < this.probSlippage);
-
-    if (!applySlippage) {
-      return { executedPrice: request.referencePrice, slippageBps: 0 };
-    }
-
-    const factor =
-      request.side === 'BUY'
-        ? 1 + this.defaultSlippageBps / 10_000
-        : 1 - this.defaultSlippageBps / 10_000;
+    const factor = !applySlippage ? 1
+      : request.side === 'BUY' ? 1 + this.defaultSlippageBps / 10_000 : 1 - this.defaultSlippageBps / 10_000;
+    const executedPrice = clampToLimit(request.referencePrice * factor, request.side, request.limitPrice);
     return {
-      executedPrice: request.referencePrice * factor,
-      slippageBps: this.defaultSlippageBps,
+      executedPrice,
+      slippageBps: (Math.abs(executedPrice - request.referencePrice) / request.referencePrice) * 10_000,
     };
   }
+}
+
+function clampToLimit(price: number, side: 'BUY' | 'SELL', limitPrice?: number): number {
+  if (limitPrice === undefined) return price;
+  return side === 'BUY' ? Math.min(price, limitPrice) : Math.max(price, limitPrice);
 }
 
 export interface FixedLatencyModelConfig {

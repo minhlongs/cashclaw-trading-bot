@@ -83,7 +83,9 @@ export class SimulatedClock implements Clock {
       firedCount += 1;
     }
 
-    this.currentMs = normalizedTarget;
+    if (normalizedTarget > this.currentMs) {
+      this.currentMs = normalizedTarget;
+    }
     return firedCount;
   }
 

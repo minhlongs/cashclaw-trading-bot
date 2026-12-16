@@ -182,7 +182,7 @@ export class OrderEmulator {
     actions: EmulatedTriggerAction[],
   ): void {
     for (const s of this.orders.values()) {
-      if (s.emulatedOrderId === triggeredOrderId || s.linkedGroupId !== linkedGroupId) continue;
+      if (s.emulatedOrderId === triggeredOrderId || s.contingencyType !== 'OCO' || s.linkedGroupId !== linkedGroupId) continue;
       if (s.status === 'TRIGGERED' || s.status === 'CANCELLED') continue;
       s.status = 'CANCELLED';
       s.updatedAtMs = nowMs;

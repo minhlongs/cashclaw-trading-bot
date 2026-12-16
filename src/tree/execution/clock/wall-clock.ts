@@ -57,10 +57,12 @@ export class WallClock implements Clock {
       .filter((t) => t.triggerAtMs <= now)
       .sort((a, b) => (a.triggerAtMs - b.triggerAtMs) || (a.sequence - b.sequence));
 
+    let firedCount = 0;
     for (const timer of due) {
       if (!this.timers.delete(timer.id)) continue;
       timer.callback(now);
+      firedCount += 1;
     }
-    return due.length;
+    return firedCount;
   }
 }

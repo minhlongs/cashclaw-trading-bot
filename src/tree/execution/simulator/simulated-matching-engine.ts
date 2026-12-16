@@ -23,11 +23,11 @@ export class SimulatedMatchingEngine {
   private readonly restingOrders = new Map<string, MutableOrder>();
   private readonly inflightQueue: InflightCommand[] = [];
   private readonly lastBarBySymbol = new Map<string, SimulatedBar>();
+  private readonly usedBarVolumeBySymbol = new Map<string, number>();
   private currentMs = 0;
   private nextCommandSeq = 1;
   private nextOrderSeq = 1;
   private nextFillSeq = 1;
-  private usedBarVolume = 0;
 
   public constructor(config: SimulatedMatchingEngineConfig = {}) {
     this.pathMode = config.pathMode ?? 'ADAPTIVE';
@@ -51,7 +51,7 @@ export class SimulatedMatchingEngine {
     const barCloseMs = Math.trunc(bar.closeTimeMs);
     if (barCloseMs < this.currentMs) throw new Error(`NON_MONOTONIC_BAR_TIME: bar=${barCloseMs} < now=${this.currentMs}`);
     this.currentMs = barCloseMs;
-    this.usedBarVolume = 0;
+    this.usedBarVolumeBySymbol.set(bar.symbol, 0);
     this.lastBarBySymbol.set(bar.symbol, bar);
 
     const path = buildBarOhlcPath(bar, this.pathMode);
@@ -82,10 +82,8 @@ export class SimulatedMatchingEngine {
   public enqueueCommand(command: SimulatedCommand, submittedAtMs = this.currentMs): InflightCommand {
     if (!Number.isFinite(submittedAtMs) || submittedAtMs < 0) throw new Error(`INVALID_SUBMITTED_AT_MS: ${submittedAtMs}`);
     const ts = Math.trunc(submittedAtMs);
-    const entry: InflightCommand = {
-      seq: this.nextCommandSeq++, submittedAtMs: ts,
-      releaseAtMs: ts + this.latencyModel.getLatencyMs(command.kind), command,
-    };
+    if (ts < this.currentMs) throw new Error(`NON_MONOTONIC_COMMAND_TIME: submitted=${ts} < now=${this.currentMs}`);
+    const entry: InflightCommand = { seq: this.nextCommandSeq++, submittedAtMs: ts, releaseAtMs: ts + this.latencyModel.getLatencyMs(command.kind), command };
     this.inflightQueue.push(entry);
     return entry;
   }
@@ -93,9 +91,9 @@ export class SimulatedMatchingEngine {
   public drainInflight(nowMs = this.currentMs): MatchingStepResult {
     if (!Number.isFinite(nowMs) || nowMs < 0) throw new Error(`INVALID_DRAIN_NOW_MS: ${nowMs}`);
     const ts = Math.trunc(nowMs);
-    if (ts > this.currentMs) this.currentMs = ts;
+    if (ts < this.currentMs) throw new Error(`NON_MONOTONIC_DRAIN_TIME: drain=${ts} < now=${this.currentMs}`);
+    this.currentMs = ts;
     const acc: DrainAcc = { fills: [], accepted: [], cancelled: [], rejected: [] };
-
     for (let idx = this.findNextDueIndex(ts); idx >= 0; idx = this.findNextDueIndex(ts)) {
       const [entry] = this.inflightQueue.splice(idx, 1);
       const cmd = entry.command;
@@ -105,21 +103,14 @@ export class SimulatedMatchingEngine {
         else acc.rejected.push({ command: cmd, reason: 'ORDER_NOT_FOUND', timestampMs: ts });
       } else this.applyModify(cmd, ts, acc);
     }
-    return {
-      fills: acc.fills, acceptedOrders: acc.accepted, cancelledOrderIds: acc.cancelled,
-      rejectedCommands: acc.rejected, restingOrderCount: this.restingOrders.size,
-    };
+    return { fills: acc.fills, acceptedOrders: acc.accepted, cancelledOrderIds: acc.cancelled, rejectedCommands: acc.rejected, restingOrderCount: this.restingOrders.size };
   }
 
-  public stepBar(
-    bar: SimulatedBar,
-    onBarProcessed?: (ctx: BarProcessedContext) => readonly SimulatedCommand[],
-  ): MatchingStepResult {
+  public stepBar(bar: SimulatedBar, onBarProcessed?: (ctx: BarProcessedContext) => readonly SimulatedCommand[]): MatchingStepResult {
     const phase1Fills = this.processBar(bar);
     const barCloseMs = Math.trunc(bar.closeTimeMs);
     if (onBarProcessed) {
-      const cmds = onBarProcessed({ bar, nowMs: barCloseMs, phase1Fills, restingOrders: this.getRestingOrders() });
-      for (const cmd of cmds) this.enqueueCommand(cmd, barCloseMs);
+      for (const cmd of onBarProcessed({ bar, nowMs: barCloseMs, phase1Fills, restingOrders: this.getRestingOrders() })) this.enqueueCommand(cmd, barCloseMs);
     }
     const phase3 = this.drainInflight(barCloseMs);
     return { ...phase3, fills: [...phase1Fills, ...phase3.fills], restingOrderCount: this.restingOrders.size };
@@ -167,15 +158,26 @@ export class SimulatedMatchingEngine {
   private tryImmediateFill(order: MutableOrder, fills: SimulatedFill[]): void {
     const bar = this.lastBarBySymbol.get(order.symbol);
     if (!bar) return;
+    const levels = order.side === 'BUY' ? bar.l2Asks : bar.l2Bids;
+    const limitCap = order.type === 'LIMIT' ? order.limitPrice : undefined;
+    let qtyCap = order.remainingQuantity;
+    if (limitCap !== undefined && levels && levels.length > 0) {
+      const eligible = levels.filter((l) => (order.side === 'BUY' ? l.price <= limitCap : l.price >= limitCap));
+      qtyCap = Math.min(qtyCap, eligible.reduce((s, l) => s + l.size, 0));
+      if (qtyCap <= QTY_EPSILON) return;
+    }
     const marketable = order.type === 'MARKET'
-      || (order.limitPrice !== undefined && (order.side === 'BUY' ? order.limitPrice >= bar.close : order.limitPrice <= bar.close));
+      || (limitCap !== undefined && (order.side === 'BUY' ? limitCap >= bar.close : limitCap <= bar.close));
     if (!marketable) return;
-    const fill = this.executeFill(order, bar, bar.close, 'TAKER');
+    const fill = this.executeFill(order, bar, bar.close, 'TAKER', qtyCap);
     if (fill) fills.push(fill);
   }
 
-  private executeFill(order: MutableOrder, bar: SimulatedBar, refPrice: number, liq: LiquiditySide): SimulatedFill | null {
-    const qty = this.fillModel.computeFillQuantity(order.remainingQuantity, bar.volume, this.usedBarVolume);
+  private executeFill(
+    order: MutableOrder, bar: SimulatedBar, refPrice: number, liq: LiquiditySide, maxQty = order.remainingQuantity,
+  ): SimulatedFill | null {
+    const used = this.usedBarVolumeBySymbol.get(bar.symbol) ?? 0;
+    const qty = this.fillModel.computeFillQuantity(Math.min(order.remainingQuantity, maxQty), bar.volume, used);
     if (qty <= QTY_EPSILON) return null;
     const { executedPrice, slippageBps } = this.fillModel.computeExecutionPrice({
       side: order.side, quantity: qty, referencePrice: refPrice, liquiditySide: liq, bar, limitPrice: order.limitPrice,
@@ -184,13 +186,13 @@ export class SimulatedMatchingEngine {
     const fee = this.feeModel.calculateFee(notionalUsd, liq);
     order.filledQuantity += qty;
     order.remainingQuantity = Math.max(0, order.remainingQuantity - qty);
-    this.usedBarVolume += qty;
+    this.usedBarVolumeBySymbol.set(bar.symbol, used + qty);
     const isPartial = order.remainingQuantity > QTY_EPSILON;
     if (!isPartial) { order.remainingQuantity = 0; this.restingOrders.delete(order.orderId); }
     return {
       fillId: `sim_fill_${this.nextFillSeq++}`, orderId: order.orderId, symbol: order.symbol, side: order.side,
       quantity: qty, price: executedPrice, notionalUsd, feeUsd: fee.feeUsd, liquiditySide: fee.liquiditySide,
-      slippageBps, timestampMs: Math.trunc(bar.closeTimeMs), isPartial,
+      slippageBps, timestampMs: this.currentMs, isPartial,
     };
   }
 }
