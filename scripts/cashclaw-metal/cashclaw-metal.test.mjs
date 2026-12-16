@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
@@ -10,7 +11,20 @@ import { computeMetalServerPlan } from './hardware-profile.mjs';
 import { createMetalGatewayServer } from './metal-gateway.mjs';
 import { renderCashClawTopHud, readD1CockpitSnapshot } from './hud/cc-top-hud.mjs';
 import { seedPaperBots } from './seed-paper-bots.mjs';
-import { parseRegimeJson, recordPaperExecution, computePositionMtmUsd } from './paper-bot-daemon.mjs';
+import {
+  parseRegimeJson,
+  recordPaperExecution,
+  computePositionMtmUsd,
+  REGIME_ADVISOR_SYSTEM_PROMPT,
+  buildRegimeAdvisorPayload,
+  emitFleetTelemetry,
+} from './paper-bot-daemon.mjs';
+import { resolveBinhPhapDbPath, openBinhPhapDb } from './binh-phap-db.mjs';
+import {
+  renderLaunchAgentPlist,
+  checkCloudflaredSocks5,
+  emitStatusTelemetry,
+} from './cashclaw-metal.mjs';
 import { computeCexWarPosture, computeHonestFillPrice, getVip0Fees, getNextFundingSettlementMs, AN_BINH_COOLDOWN_MS } from './binh-phap/cex-war-posture.mjs';
 import { classifyCexTerrain, evaluateCexFiveSpies } from './binh-phap/cex-terrain-spies.mjs';
 import { evaluateChinhCarry2Leg, evaluateKyPerp2Way4h } from './binh-phap/cex-ky-chinh-strategies.mjs';
@@ -468,4 +482,219 @@ test('recordPaperExecution atomically persists 2-leg carry and Perp 2-Way (long/
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('immutable release install creates releases/<ver>-<sha>, flips current/ atomically, links bin, and renders current/ launchd plist', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-release-test-'));
+  const dataHome = path.join(tmpDir, 'data-home');
+  const binDir = path.join(tmpDir, 'bin');
+  const installSh = path.join(__dirname, 'install.sh');
+  try {
+    // 1. First install -> releases/0.1.0-r1
+    execFileSync('/bin/bash', [installSh], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CASHCLAW_DATA_HOME: dataHome,
+        CASHCLAW_BIN_DIR: binDir,
+        CASHCLAW_RELEASE_ID: '0.1.0-r1',
+      },
+    });
+    const rel1 = path.join(dataHome, 'releases', '0.1.0-r1');
+    assert.equal(fs.existsSync(path.join(rel1, 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs')), true);
+    assert.equal(fs.existsSync(path.join(rel1, 'kits', 'cashclaw', 'kit.yaml')), true);
+    assert.equal(fs.existsSync(path.join(rel1, 'RELEASE_META.json')), true);
+    assert.equal(fs.existsSync(path.join(rel1, '.git')), false);
+    assert.equal(fs.existsSync(path.join(rel1, 'scripts', 'cashclaw-metal', 'solana-desk-py')), false);
+
+    const currentLink = path.join(dataHome, 'current');
+    assert.equal(fs.lstatSync(currentLink).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(currentLink), 'releases/0.1.0-r1');
+    assert.equal(fs.realpathSync(currentLink), fs.realpathSync(rel1));
+
+    const binLink = path.join(binDir, 'cashclaw-metal');
+    assert.equal(fs.lstatSync(binLink).isSymbolicLink(), true);
+    assert.equal(
+      fs.readlinkSync(binLink),
+      path.join(dataHome, 'current', 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs'),
+    );
+
+    // 2. Second install -> releases/0.1.0-r2 flips current/ atomically while preserving r1
+    execFileSync('/bin/bash', [installSh], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CASHCLAW_DATA_HOME: dataHome,
+        CASHCLAW_BIN_DIR: binDir,
+        CASHCLAW_RELEASE_ID: '0.1.0-r2',
+      },
+    });
+    assert.equal(fs.readlinkSync(currentLink), 'releases/0.1.0-r2');
+    assert.equal(fs.existsSync(rel1), true, 'previous immutable release must remain intact');
+
+    // 3. Plist rendering points to current/ and never hardcodes a mutable repo path
+    const stateDir = path.join(dataHome, 'state');
+    const plistXml = renderLaunchAgentPlist({
+      repoRoot: '/Users/example/mutable-repo-should-not-appear',
+      dataHome,
+      stateDir,
+      currentEntry: path.join(dataHome, 'current', 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs'),
+    });
+    assert.ok(plistXml, 'plist template must render');
+    assert.equal(
+      plistXml.includes(`<string>${path.join(dataHome, 'current', 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs')}</string>`),
+      true,
+    );
+    assert.equal(plistXml.includes('<string>supervise</string>'), true);
+    assert.equal(plistXml.includes('mutable-repo-should-not-appear'), false);
+    assert.equal(plistXml.includes('LIVE_TRADING_ENABLED'), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Binh Phap isolated SQLite self-initializes at state/binh-phap.sqlite without touching .wrangler', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-bp-iso-'));
+  const dataHome = path.join(tmpDir, 'data-home');
+  const stateDir = path.join(dataHome, 'state');
+  const fakeRepo = path.join(tmpDir, 'fake-repo');
+  fs.mkdirSync(fakeRepo, { recursive: true });
+  const prevEnv = process.env.CASHCLAW_BINH_PHAP_DB;
+  delete process.env.CASHCLAW_BINH_PHAP_DB;
+  try {
+    const dbPath = resolveBinhPhapDbPath({ stateDir, dataHome });
+    assert.equal(dbPath, path.join(stateDir, 'binh-phap.sqlite'));
+    assert.equal(dbPath.includes('.wrangler'), false);
+
+    // Self-initializes from scratch (file does not exist yet)
+    const seeded = seedPaperBots(dbPath, 'A');
+    assert.equal(seeded.profile, 'A');
+    assert.equal(seeded.seeded.length, 6);
+    assert.equal(fs.existsSync(dbPath), true);
+    assert.equal(fs.existsSync(path.join(fakeRepo, '.wrangler')), false);
+
+    const db = openBinhPhapDb(dbPath);
+    try {
+      const stateStore = { positions: {}, lastSlAtMs: {} };
+      const bot = { id: 'cc-bp-a-chinh-sol', pair: 'SOL/USDT' };
+      const ticker = { bid: 100, ask: 100.1, last: 100.05, perpBid: 100.1, perpAsk: 100.2, perpLast: 100.15 };
+      recordPaperExecution(db, {
+        bot,
+        signal: { action: 'open_2leg', qty: 5, marginUsd: 500, spotFeeRate: 0.001, perpFeeRate: 0.0005, nextFundingMs: 1000, reason: 'iso-test' },
+        ticker,
+        slippageBps: 2,
+        stateStore,
+      });
+    } finally {
+      db.close();
+    }
+
+    const snap = readD1CockpitSnapshot(dbPath);
+    assert.equal(snap.ok, true);
+    assert.equal(snap.activeBots, 6);
+    assert.equal(snap.openPositions, 1);
+    assert.equal(snap.totalTrades, 1);
+    assert.equal(fs.existsSync(path.join(fakeRepo, '.wrangler')), false);
+  } finally {
+    if (prevEnv !== undefined) process.env.CASHCLAW_BINH_PHAP_DB = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('cloudflared :1080 TCP doctor check and QuantKit fleet telemetry atomic emission', async () => {
+  // 1. Live ephemeral TCP server -> ok: true; closed port -> ok: false (non-fatal)
+  const srv = net.createServer((sock) => sock.end());
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const openPort = srv.address().port;
+  const openRes = await checkCloudflaredSocks5(openPort, '127.0.0.1');
+  assert.equal(openRes.ok, true);
+  assert.match(openRes.detail, /listening/);
+
+  await new Promise((resolve) => srv.close(resolve));
+  const closedRes = await checkCloudflaredSocks5(openPort, '127.0.0.1');
+  assert.equal(closedRes.ok, false);
+  assert.match(closedRes.detail, /not listening/);
+
+  // 2. Atomic fleet telemetry emission to explicit temp path + status helper
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-fleet-tel-'));
+  const telPath = path.join(tmpDir, 'quantkit', 'fleet-telemetry', 'cashclaw.json');
+  const stateDir = path.join(tmpDir, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  try {
+    const res = emitFleetTelemetry(
+      {
+        status: 'ok',
+        pid: 4242,
+        tickCount: 19,
+        mtmPnl: 14.567,
+        drawdownPct: 0.423,
+        posture: 'CHINH_CHIEN',
+        regime: 'trending',
+        equityUsd: 60014.57,
+        updatedAtMs: 1797423058183,
+      },
+      { telemetryFile: telPath },
+    );
+    assert.equal(res.written, true);
+    const parsed = JSON.parse(fs.readFileSync(telPath, 'utf8'));
+    assert.equal(parsed.service, 'cashclaw');
+    assert.equal(parsed.status, 'ok');
+    assert.equal(parsed.pid, 4242);
+    assert.equal(parsed.tickCount, 19);
+    assert.equal(parsed.mtmPnl, 14.57);
+    assert.equal(parsed.drawdownPct, 0.42);
+    assert.equal(parsed.paperOnly, true);
+    assert.equal(typeof parsed.updatedAt, 'string');
+
+    // Verify status helper reads binh-phap-telemetry.json and emits
+    fs.writeFileSync(
+      path.join(stateDir, 'binh-phap-telemetry.json'),
+      JSON.stringify({ openMtmUsd: -3.25, mtmDdPct: 1.15, posture: 'THU_BINH', equityUsd: 59996.75, updatedAtMs: 1797423060000 }),
+    );
+    const statusEmit = emitStatusTelemetry(
+      { stateDir },
+      { ticker: { alive: true, pid: 9999, heartbeat: { ticks: 55, lastStatus: 'ok', regime: 'ranging', lastTickMs: 1797423060000 } } },
+      { telemetryFile: telPath },
+    );
+    assert.equal(statusEmit.written, true);
+    const parsed2 = JSON.parse(fs.readFileSync(telPath, 'utf8'));
+    assert.equal(parsed2.pid, 9999);
+    assert.equal(parsed2.tickCount, 55);
+    assert.equal(parsed2.mtmPnl, -3.25);
+    assert.equal(parsed2.drawdownPct, 1.15);
+    assert.equal(parsed2.posture, 'THU_BINH');
+    assert.equal(parsed2.paperOnly, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Qwen4 regime advisor uses 100% static system prompt prefix for KV-cache hits', () => {
+  const snapA = [
+    { pair: 'BTC/USDT', ts: '2026-12-16T00:00:00Z', price: 92100.5, chg24hPct: 2.4, realizedVolPct: 41.2, atrPct: 1.8, annualCarryBps: 1120, terrain: 'TONG_DIA' },
+  ];
+  const snapB = [
+    { pair: 'SOL/USDT', ts: '2026-12-16T12:34:56Z', price: 185.12, chg24hPct: -6.8, realizedVolPct: 78.9, atrPct: 4.5, annualCarryBps: -340, terrain: 'TU_DIA' },
+    { pair: 'ETH/USDT', ts: '2026-12-16T12:34:56Z', price: 3420.0, chg24hPct: -3.1, realizedVolPct: 55.0, atrPct: 2.9, annualCarryBps: 450, terrain: 'AI_DIA' },
+  ];
+
+  const payloadA = buildRegimeAdvisorPayload(snapA);
+  const payloadB = buildRegimeAdvisorPayload(snapB);
+
+  // Byte-identical static system prompt across completely different timestamps/markets
+  assert.equal(payloadA.system, REGIME_ADVISOR_SYSTEM_PROMPT);
+  assert.equal(payloadA.system, payloadB.system);
+  assert.equal(Buffer.compare(Buffer.from(payloadA.system, 'utf8'), Buffer.from(payloadB.system, 'utf8')), 0);
+
+  // Zero dynamic market/timestamp leakage in system prompt
+  assert.equal(payloadA.system.includes('92100'), false);
+  assert.equal(payloadA.system.includes('2026-12-16'), false);
+  assert.equal(payloadA.system.includes('BTC/USDT'), false);
+
+  // Dynamic context strictly lives in user message
+  assert.equal(payloadA.messages.length, 1);
+  assert.equal(payloadA.messages[0].role, 'user');
+  assert.equal(payloadA.messages[0].content.includes('92100.5'), true);
+  assert.equal(payloadB.messages[0].content.includes('185.12'), true);
+  assert.notEqual(payloadA.messages[0].content, payloadB.messages[0].content);
 });

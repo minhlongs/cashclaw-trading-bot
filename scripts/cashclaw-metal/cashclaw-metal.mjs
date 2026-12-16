@@ -41,6 +41,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -48,6 +49,8 @@ import { fileURLToPath } from 'node:url';
 import { detectAppleHardware, computeMetalServerPlan } from './hardware-profile.mjs';
 import { readD1CockpitSnapshot, readTickerLogTail, renderCashClawTopHud } from './hud/cc-top-hud.mjs';
 import { seedPaperBots } from './seed-paper-bots.mjs';
+import { resolveBinhPhapDbPath } from './binh-phap-db.mjs';
+import { emitFleetTelemetry } from './paper-bot-daemon.mjs';
 
 // ---------------------------------------------------------------------------
 // Loopback proxy hygiene — set BEFORE any fetch/spawn (PolyKit pattern).
@@ -85,7 +88,7 @@ function gitRoot(startDir) {
   }
 }
 
-function resolveConfig() {
+export function resolveConfig() {
   const repoRoot =
     process.env.CASHCLAW_REPO_ROOT ||
     gitRoot(SCRIPT_DIR) ||
@@ -94,14 +97,19 @@ function resolveConfig() {
   const stateDir = process.env.CASHCLAW_STATE_DIR || path.join(dataHome, 'state');
   const binDir = process.env.CASHCLAW_BIN_DIR || path.join(HOME, '.local', 'bin');
   const polykitDataHome = path.join(HOME, '.local', 'share', 'polykit-metal');
+  const binhPhapDb = resolveBinhPhapDbPath({ stateDir, dataHome });
+  const currentEntry = path.join(dataHome, 'current', 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs');
   return {
     repoRoot,
     dataHome,
     stateDir,
     binDir,
+    currentEntry,
+    binhPhapDb,
     backendPort: Number(process.env.CASHCLAW_PORT) || 8090,
     gatewayPort: Number(process.env.CASHCLAW_GATEWAY_PORT) || 8093,
     appPort: Number(process.env.CASHCLAW_APP_PORT) || 8787,
+    cloudflaredPort: Number(process.env.CASHCLAW_CLOUDFLARED_PORT) || 1080,
     apiKeyFile: path.join(dataHome, 'api-key.secret'),
     // PolyKit runs llama with --api-key-file pointing at its own secret; when attached we
     // must forward THAT token upstream while still verifying clients against our own.
@@ -598,12 +606,16 @@ function launchdBootout() {
   }
 }
 
-function renderLaunchAgentPlist(cfg) {
+export function renderLaunchAgentPlist(cfg) {
   const tmplPath = path.join(SCRIPT_DIR, 'templates', `${LAUNCHD_LABEL}.plist.tmpl`);
   if (!fs.existsSync(tmplPath)) return null;
+  const currentEntry =
+    cfg.currentEntry ||
+    path.join(cfg.dataHome, 'current', 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs');
   return fs
     .readFileSync(tmplPath, 'utf8')
     .replaceAll('{{NODE_BIN}}', process.execPath)
+    .replaceAll('{{CURRENT_ENTRY}}', currentEntry)
     .replaceAll('{{REPO_ROOT}}', cfg.repoRoot)
     .replaceAll('{{USER_HOME}}', HOME)
     .replaceAll('{{DATA_HOME}}', cfg.dataHome)
@@ -1012,6 +1024,7 @@ async function startTicker(cfg, { quiet = false } = {}) {
   const args = [
     cfg.paths.tickerScript,
     '--repo-root', cfg.repoRoot,
+    '--db-path', cfg.binhPhapDb,
     '--interval-sec', '30',
     '--advisor-interval-sec', '1200',
     '--gateway-port', String(cfg.gatewayPort),
@@ -1020,8 +1033,13 @@ async function startTicker(cfg, { quiet = false } = {}) {
   ];
   const child = spawnDetached(process.execPath, ['--no-warnings', ...args], {
     logFile: cfg.paths.tickerLog,
-    cwd: cfg.repoRoot,
-    env: { CASHCLAW_REPO_ROOT: cfg.repoRoot },
+    cwd: cfg.dataHome,
+    env: {
+      CASHCLAW_REPO_ROOT: cfg.repoRoot,
+      CASHCLAW_DATA_HOME: cfg.dataHome,
+      CASHCLAW_STATE_DIR: cfg.stateDir,
+      CASHCLAW_BINH_PHAP_DB: cfg.binhPhapDb,
+    },
   });
   writeSecureFile(cfg.paths.tickerPid, `${child.pid}\n`);
   if (!quiet) console.log(`[cashclaw-metal] paper bot daemon started (pid ${child.pid}, 30s tick + 20m Qwen4 regime advisor)`);
@@ -1450,8 +1468,68 @@ function fmtStatusLines(s) {
   return lines;
 }
 
+export function probeTcpPort(host, port, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+export async function checkCloudflaredSocks5(port = 1080, host = '127.0.0.1') {
+  const listening = await probeTcpPort(host, port, 1000);
+  return {
+    ok: listening,
+    host,
+    port,
+    detail: listening
+      ? `${host}:${port} listening (cloudflared SOCKS5 proxy active)`
+      : `${host}:${port} not listening (optional SOCKS5 proxy offline)`,
+  };
+}
+
+export function emitStatusTelemetry(cfg, statusObj, { telemetryFile } = {}) {
+  let bp = null;
+  try {
+    bp = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'binh-phap-telemetry.json'), 'utf8'));
+  } catch {
+    bp = null;
+  }
+  const hb = statusObj?.ticker?.heartbeat || {};
+  const tickerAlive = Boolean(statusObj?.ticker?.alive);
+  const derivedStatus = !tickerAlive
+    ? 'down'
+    : hb.lastStatus || 'ok';
+  return emitFleetTelemetry(
+    {
+      status: derivedStatus,
+      pid: statusObj?.ticker?.pid ?? hb.pid ?? null,
+      tickCount: hb.ticks ?? 0,
+      mtmPnl: bp?.openMtmUsd ?? 0,
+      drawdownPct: bp?.mtmDdPct ?? 0,
+      posture: bp?.posture || hb.posture || 'CHINH_CHIEN',
+      regime: hb.regime || 'ranging',
+      equityUsd: bp?.equityUsd ?? null,
+      updatedAtMs: hb.lastTickMs || bp?.updatedAtMs || Date.now(),
+    },
+    { telemetryFile },
+  );
+}
+
 async function cmdStatus(cfg, opts = {}) {
   const s = await collectStatus(cfg);
+  if (opts.emitTelemetry) {
+    emitStatusTelemetry(cfg, s);
+  }
   if (opts.json) {
     console.log(JSON.stringify(s, null, 2));
     return;
@@ -1475,7 +1553,8 @@ async function renderHudFrame(cfg, { filter = 'ALL' } = {}) {
     '',
   ].join('\n');
   writeSecureFile(cfg.paths.hud, statuslineText);
-  const d1Snap = readD1CockpitSnapshot(findD1Sqlite(cfg));
+  const cockpitDbPath = fs.existsSync(cfg.binhPhapDb) ? cfg.binhPhapDb : findD1Sqlite(cfg);
+  const d1Snap = readD1CockpitSnapshot(cockpitDbPath);
   const logLines = readTickerLogTail(cfg.paths.tickerLog, filter, 6);
   let regimeInfo = null;
   try {
@@ -1644,6 +1723,10 @@ async function cmdDoctor(cfg, opts = {}) {
 
   const d1 = await d1Status(cfg);
   add('d1-local', d1.ok && d1.leasesTable, d1.ok ? `${d1.tables} tables, leases ${d1.leaseRows} rows` : d1.error || 'missing', d1.ok ? 'fail' : 'warn');
+  add('binh-phap-db', fs.existsSync(cfg.binhPhapDb), cfg.binhPhapDb, 'warn');
+
+  const socks5 = await checkCloudflaredSocks5(cfg.cloudflaredPort);
+  add('cloudflared-socks5', socks5.ok, socks5.detail, 'warn');
 
   add('api-key', fs.existsSync(cfg.apiKeyFile), cfg.apiKeyFile, 'warn');
   const deskCheck = verifyDeskSettings(cfg);
@@ -2011,10 +2094,11 @@ Commands:
                       skip gateway/app/ticker (gateway wake path)
   stop                Stop launchd agent + ticker/app/gateway; :8090 only if CashClaw booted it
   restart             stop + start
-  status [--json]     Live gateway/backend/app/ticker/D1/launchd health
+  status [--json] [--emit-telemetry]
+                      Live gateway/backend/app/ticker/D1/launchd health (optionally emit QuantKit fleet telemetry)
   hud [--watch]       Bloomberg Terminal Cockpit (or one-shot snapshot + state/hud-status.txt)
   seed-bots [--profile=A|B]
-                      Idempotently seed local D1 Binh Pháp paper bots (Profile A or B, 100% Paper Mode)
+                      Idempotently seed isolated state/binh-phap.sqlite paper bots (Profile A or B, 100% Paper Mode)
   backtest-oos [--symbols=BTCUSDT,ETHUSDT,SOLUSDT] [--json]
                       Walk-Forward Out-of-Sample Backtest (2022–2026) with VIP-0 fees & slippage
   backtest-v3 [--json]
@@ -2039,6 +2123,7 @@ async function main() {
   };
   const opts = {
     json: rest.includes('--json'),
+    emitTelemetry: rest.includes('--emit-telemetry'),
     backendOnly: rest.includes('--backend-only'),
     withApp: rest.includes('--with-app'),
     watch: rest.includes('--watch'),
@@ -2051,8 +2136,7 @@ async function main() {
 
   switch (cmd) {
     case 'seed-bots': {
-      const sqlite = findD1Sqlite(cfg);
-      const res = seedPaperBots(sqlite, opts.profile);
+      const res = seedPaperBots(cfg.binhPhapDb, opts.profile);
       console.log(JSON.stringify(res, null, 2));
       break;
     }
@@ -2125,7 +2209,18 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`[cashclaw-metal] ${err?.message || err}`);
-  process.exitCode = 1;
-});
+function isMainEntry(argv1, selfFile) {
+  if (!argv1) return false;
+  try {
+    return fs.realpathSync(argv1) === fs.realpathSync(selfFile);
+  } catch {
+    return path.resolve(argv1) === path.resolve(selfFile);
+  }
+}
+
+if (isMainEntry(process.argv[1], fileURLToPath(import.meta.url))) {
+  main().catch((err) => {
+    console.error(`[cashclaw-metal] ${err?.message || err}`);
+    process.exitCode = 1;
+  });
+}

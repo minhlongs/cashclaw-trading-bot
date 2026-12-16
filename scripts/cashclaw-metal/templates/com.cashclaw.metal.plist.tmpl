@@ -8,17 +8,15 @@
   <array>
     <string>{{NODE_BIN}}</string>
     <string>--no-warnings</string>
-    <string>{{REPO_ROOT}}/scripts/cashclaw-metal/cashclaw-metal.mjs</string>
+    <string>{{CURRENT_ENTRY}}</string>
     <string>supervise</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>{{REPO_ROOT}}</string>
+  <string>{{DATA_HOME}}</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>{{USER_HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    <key>CASHCLAW_REPO_ROOT</key>
-    <string>{{REPO_ROOT}}</string>
     <key>CASHCLAW_DATA_HOME</key>
     <string>{{DATA_HOME}}</string>
     <key>CASHCLAW_STATE_DIR</key>

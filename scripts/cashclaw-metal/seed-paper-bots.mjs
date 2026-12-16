@@ -16,8 +16,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { openBinhPhapDb, resolveBinhPhapDbPath } from './binh-phap-db.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -156,10 +156,8 @@ export function seedPaperBots(sqlitePath, profile = 'A') {
   if (!bots) {
     throw new Error(`Unknown paper bot profile "${profile}" (expected A or B)`);
   }
-  if (!sqlitePath || !fs.existsSync(sqlitePath)) {
-    throw new Error(`Local D1 SQLite not found at ${sqlitePath || '(empty)'}; run cashclaw-metal d1 migrate first`);
-  }
-  const db = new DatabaseSync(sqlitePath);
+  const resolvedPath = sqlitePath ? path.resolve(sqlitePath) : resolveBinhPhapDbPath();
+  const db = openBinhPhapDb(resolvedPath);
   try {
     db.exec('PRAGMA busy_timeout = 3000;');
     const now = Date.now();
@@ -214,7 +212,7 @@ export function seedPaperBots(sqlitePath, profile = 'A') {
         });
       }
       db.exec('COMMIT');
-      return { profile: key, sqlitePath, retiredLegacy, seeded };
+      return { profile: key, sqlitePath: resolvedPath, retiredLegacy, seeded };
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
@@ -239,9 +237,8 @@ if (isMainEntry(process.argv[1], __filename)) {
     const hit = args.find((a) => a.startsWith(`--${name}=`));
     return hit ? hit.split('=').slice(1).join('=') : fb;
   };
-  const repoRoot = path.resolve(opt('repo-root', process.env.CASHCLAW_REPO_ROOT || process.cwd()));
   const profile = opt('profile', 'A');
-  const sqlitePath = findLocalD1Sqlite(repoRoot);
-  const res = seedPaperBots(sqlitePath, profile);
+  const dbPath = opt('db-path', '') || resolveBinhPhapDbPath();
+  const res = seedPaperBots(dbPath, profile);
   console.log(JSON.stringify(res, null, 2));
 }

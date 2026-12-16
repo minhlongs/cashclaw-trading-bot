@@ -16,8 +16,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { openBinhPhapDb, resolveBinhPhapDbPath } from './binh-phap-db.mjs';
 import {
   computeCexWarPosture,
   computeSlippageBps,
@@ -53,18 +53,60 @@ function parseArgs(argv) {
   return out;
 }
 
-function findD1Sqlite(repoRoot) {
-  if (process.env.CASHCLAW_D1_SQLITE) return process.env.CASHCLAW_D1_SQLITE;
-  const dir = path.join(repoRoot, '.wrangler', 'state', 'v3', 'd1', 'miniflare-D1DatabaseObject');
+export function resolveFleetTelemetryPath(explicitPath) {
+  if (explicitPath) return { filePath: path.resolve(explicitPath), explicit: true };
+  if (process.env.CASHCLAW_FLEET_TELEMETRY_FILE) {
+    return { filePath: path.resolve(process.env.CASHCLAW_FLEET_TELEMETRY_FILE), explicit: true };
+  }
+  return {
+    filePath: path.join(os.homedir(), '.local', 'share', 'quantkit', 'fleet-telemetry', 'cashclaw.json'),
+    explicit: false,
+  };
+}
+
+export function emitFleetTelemetry(
+  {
+    status = 'ok',
+    pid = process.pid,
+    tickCount = 0,
+    mtmPnl = 0,
+    drawdownPct = 0,
+    posture = 'CHINH_CHIEN',
+    regime = 'ranging',
+    equityUsd = null,
+    updatedAtMs = Date.now(),
+  } = {},
+  { telemetryFile } = {},
+) {
+  const { filePath, explicit } = resolveFleetTelemetryPath(telemetryFile);
+  const parentDir = path.dirname(filePath);
+  if (!explicit && !fs.existsSync(parentDir)) {
+    return { written: false, path: filePath, reason: 'parent-missing' };
+  }
+  const tsMs = Number.isFinite(Number(updatedAtMs)) ? Number(updatedAtMs) : Date.now();
+  const payload = {
+    service: 'cashclaw',
+    status: String(status || 'unknown'),
+    pid: pid ?? null,
+    tickCount: Number(tickCount ?? 0) || 0,
+    mtmPnl: Number.isFinite(Number(mtmPnl)) ? Math.round(Number(mtmPnl) * 100) / 100 : 0,
+    drawdownPct: Number.isFinite(Number(drawdownPct)) ? Math.round(Number(drawdownPct) * 100) / 100 : 0,
+    posture: String(posture || 'CHINH_CHIEN'),
+    regime: String(regime || 'ranging'),
+    ...(equityUsd != null && Number.isFinite(Number(equityUsd)) ? { equityUsd: Math.round(Number(equityUsd) * 100) / 100 } : {}),
+    updatedAt: new Date(tsMs).toISOString(),
+    updatedAtMs: tsMs,
+    paperOnly: true,
+  };
   try {
-    const files = fs
-      .readdirSync(dir)
-      .filter((f) => f.endsWith('.sqlite') && f !== 'metadata.sqlite')
-      .map((f) => path.join(dir, f))
-      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    return files[0] || '';
-  } catch {
-    return '';
+    if (explicit) fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, filePath);
+    return { written: true, path: filePath, payload };
+  } catch (err) {
+    console.warn(`[daemon] fleet telemetry write skipped (${path.basename(filePath)}): ${err?.message || err}`);
+    return { written: false, path: filePath, error: String(err?.message || err) };
   }
 }
 
@@ -239,6 +281,31 @@ export function parseRegimeJson(rawText) {
   }
 }
 
+// Static system prompt prefix for llama serve --kv-unified KV-cache reuse.
+// Invariant: NEVER interpolate timestamps, prices, counts, or any dynamic state here.
+export const REGIME_ADVISOR_SYSTEM_PROMPT = [
+  'You are a quantitative CEX regime classifier (Spy #5 of Binh Phap).',
+  'Classify the current 4H market regime into strictly one of: "ranging", "trending", or "high_vol_halt".',
+  'Input is a JSON array of CLOSED-4H market snapshots containing price, 24h%, realizedVol%, ATR%, annualCarryBps, and terrain.',
+  'Reply with ONLY a compact JSON object matching this exact schema:',
+  '{"regime":"ranging|trending|high_vol_halt","confidence":0.0-1.0,"note":"<=10 words"}',
+].join('\n');
+
+export function buildRegimeAdvisorPayload(marketSnapshot) {
+  return {
+    model: 'Qwen4-35B-A3B',
+    max_tokens: 160,
+    temperature: 0,
+    system: REGIME_ADVISOR_SYSTEM_PROMPT,
+    messages: [
+      {
+        role: 'user',
+        content: `Live CLOSED-4H market snapshot (price, 24h%, realizedVol%, ATR%, annualCarryBps, terrain): ${JSON.stringify(marketSnapshot)}`,
+      },
+    ],
+  };
+}
+
 async function runSlowLoopRegimeAdvisor({ gatewayPort, apiKeyFile, stateDir, marketSnapshot }) {
   try {
     const apiKey = apiKeyFile && fs.existsSync(apiKeyFile) ? fs.readFileSync(apiKeyFile, 'utf8').trim() : '';
@@ -246,11 +313,7 @@ async function runSlowLoopRegimeAdvisor({ gatewayPort, apiKeyFile, stateDir, mar
       console.warn('[advisor] fail-open (missing api-key.secret) — keeping prior regime');
       return null;
     }
-    const prompt = [
-      'You are a quantitative CEX regime classifier (Spy #5 of Binh Phap). Classify the current 4H market regime into strictly one of: "ranging", "trending", or "high_vol_halt".',
-      `Live CLOSED-4H market snapshot (price, 24h%, realizedVol%, ATR%, annualCarryBps, terrain): ${JSON.stringify(marketSnapshot)}`,
-      'Reply with ONLY a compact JSON object: {"regime":"ranging|trending|high_vol_halt","confidence":0.0-1.0,"note":"<=10 words"}',
-    ].join('\n');
+    const payload = buildRegimeAdvisorPayload(marketSnapshot);
     const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
       method: 'POST',
       headers: {
@@ -260,12 +323,7 @@ async function runSlowLoopRegimeAdvisor({ gatewayPort, apiKeyFile, stateDir, mar
         'X-Kit-Id': 'cashclawkit',
         'X-Kit-Priority': 'p2',
       },
-      body: JSON.stringify({
-        model: 'Qwen4-35B-A3B',
-        max_tokens: 160,
-        temperature: 0,
-        messages: [{ role: 'user', content: prompt }],
-      }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(25_000),
     });
     if (!res.ok) {
@@ -520,7 +578,12 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repoRoot = path.resolve(args['repo-root'] || process.env.CASHCLAW_REPO_ROOT || process.cwd());
-  const stateDir = path.resolve(args['state-dir'] || path.join(repoRoot, '.cashclaw-metal-state'));
+  const stateDir = path.resolve(
+    args['state-dir'] ||
+      process.env.CASHCLAW_STATE_DIR ||
+      path.join(process.env.CASHCLAW_DATA_HOME || path.join(os.homedir(), '.local', 'share', 'cashclaw-metal'), 'state'),
+  );
+  const binhPhapDbPath = resolveBinhPhapDbPath({ dbPath: args['db-path'], stateDir });
   const intervalMs = Math.max(10, Number(args['interval-sec']) || 30) * 1000;
   const advisorIntervalMs = Math.max(300, Number(args['advisor-interval-sec']) || 1200) * 1000;
   const gatewayPort = Number(args['gateway-port'] || process.env.CASHCLAW_GATEWAY_PORT || 8093);
@@ -565,9 +628,27 @@ async function main() {
     ticks: 0,
     regime: currentRegime,
     posture: 'CHINH_CHIEN',
+    dbPath: binhPhapDbPath,
   };
-  writeJsonAtomic(hbFile, hb);
-  console.log(`[daemon] started pid=${process.pid} mode=BINH-PHAP-V2-VIP0-PAPER repo=${repoRoot} interval=${intervalMs / 1000}s advisor=${advisorIntervalMs / 1000}s`);
+  let lastMtmPnl = 0;
+  let lastDrawdownPct = 0;
+  let lastEquityUsd = null;
+  const syncHeartbeatAndFleet = () => {
+    writeJsonAtomic(hbFile, hb);
+    emitFleetTelemetry({
+      status: hb.lastStatus,
+      pid: hb.pid,
+      tickCount: hb.ticks,
+      mtmPnl: lastMtmPnl,
+      drawdownPct: lastDrawdownPct,
+      posture: hb.posture,
+      regime: hb.regime,
+      equityUsd: lastEquityUsd,
+      updatedAtMs: hb.lastTickMs || Date.now(),
+    });
+  };
+  syncHeartbeatAndFleet();
+  console.log(`[daemon] started pid=${process.pid} mode=BINH-PHAP-V2-VIP0-PAPER db=${binhPhapDbPath} interval=${intervalMs / 1000}s advisor=${advisorIntervalMs / 1000}s`);
 
   let stopping = false;
   let wakeSleep = null;
@@ -583,20 +664,13 @@ async function main() {
     let advisorSnapshot = null;
     if (fs.existsSync(pauseFile) || fs.existsSync(globalKillFile)) {
       hb.lastStatus = 'paused';
-      writeJsonAtomic(hbFile, hb);
+      syncHeartbeatAndFleet();
     } else {
       const t0 = Date.now();
-      const sqlitePath = findD1Sqlite(repoRoot);
-      if (!sqlitePath || !fs.existsSync(sqlitePath)) {
-        hb.consecutiveFailures += 1;
-        hb.lastStatus = 'fail';
-        writeJsonAtomic(hbFile, hb);
-        console.error('[daemon] local D1 sqlite missing');
-      } else {
-        const db = new DatabaseSync(sqlitePath);
-        try {
-          db.exec('PRAGMA busy_timeout = 3000;');
-          const bots = db.prepare("SELECT * FROM bots WHERE status = 'paper_test' ORDER BY id ASC").all();
+      const db = openBinhPhapDb(binhPhapDbPath);
+      try {
+        db.exec('PRAGMA busy_timeout = 3000;');
+        const bots = db.prepare("SELECT * FROM bots WHERE status = 'paper_test' ORDER BY id ASC").all();
 
           const botContexts = [];
           let totalAllocated = 0;
@@ -781,6 +855,9 @@ async function main() {
           });
 
           const elapsedMs = Date.now() - t0;
+          lastMtmPnl = Math.round(totalOpenMtm * 100) / 100;
+          lastDrawdownPct = Math.round(warPosture.mtmDdPct * 10_000) / 100;
+          lastEquityUsd = Math.round(equityUsd * 100) / 100;
           hb.ticks += 1;
           hb.lastTickMs = Date.now();
           hb.lastStatus = 'ok';
@@ -788,7 +865,7 @@ async function main() {
           hb.regime = currentRegime;
           hb.posture = warPosture.mode;
           hb.elapsedMs = elapsedMs;
-          writeJsonAtomic(hbFile, hb);
+          syncHeartbeatAndFleet();
           console.log(
             `[ticker] tick #${hb.ticks} ok — posture=${warPosture.mode} dd=${(warPosture.mtmDdPct * 100).toFixed(2)}% mtm=${totalOpenMtm >= 0 ? '+' : ''}$${totalOpenMtm.toFixed(2)} ${botTelemetry.map((b) => `${b.pair}=${b.last}(${b.terrain}/${b.spies})`).join(' ')} elapsedMs=${elapsedMs}`,
           );
@@ -797,12 +874,11 @@ async function main() {
           hb.lastTickMs = Date.now();
           hb.lastStatus = 'fail';
           hb.consecutiveFailures += 1;
-          writeJsonAtomic(hbFile, hb);
+          syncHeartbeatAndFleet();
           console.error(`[ticker] tick #${hb.ticks} fail — ${err?.message || err}`);
         } finally {
           db.close();
         }
-      }
     }
 
     if (
@@ -818,7 +894,7 @@ async function main() {
           if (advised?.regime) {
             currentRegime = advised.regime;
             hb.regime = currentRegime;
-            writeJsonAtomic(hbFile, hb);
+            syncHeartbeatAndFleet();
           }
         })
         .catch(() => { /* already logged fail-open */ })
