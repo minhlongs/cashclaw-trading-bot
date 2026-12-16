@@ -10,6 +10,7 @@ import { TerminalQuickActions } from './terminal-quick-actions';
 import { DeliberationSignalCard } from './deliberation-signal-card';
 import { CockpitHudSection } from './cockpit-hud-section';
 import { V7MetricsCard } from './v7-metrics-card';
+import { ExecutionParityCard } from './execution-parity-card';
 import { DashboardBotList } from './dashboard-bot-list';
 import { DashboardTopKpiCards, DashboardPerformanceGrid } from './dashboard-kpi-cards';
 import { DashboardViewTabs, type DashboardViewMode } from './dashboard-view-tabs';
@@ -82,7 +83,7 @@ export default function DashboardClient() {
       </header>
       <DashboardTopKpiCards kpis={kpis} bots={bots} />
       <div className={showTrading ? '' : 'hidden'}><TerminalQuickActions bots={bots} /><MarketWatchCard /></div>
-      <div className={showTelemetry ? '' : 'hidden'}><CockpitHudSection /><V7MetricsCard /><DeliberationSignalCard /></div>
+      <div className={showTelemetry ? '' : 'hidden'}><CockpitHudSection /><V7MetricsCard /><ExecutionParityCard /><DeliberationSignalCard /></div>
       <div className={showTrading ? '' : 'hidden'}><StrategyVisualizerCard bots={bots} /><DashboardBotList bots={bots} /><DashboardPerformanceGrid kpis={kpis} bots={bots} /></div>
     </section>
   );

@@ -126,6 +126,17 @@
     "v7Metrics": {
       "title": "Bảng Giám Sát Định Lượng v7 Đa Trụ Cột"
     },
+    "executionParity": {
+      "title": "Đồng Bộ Thực Thi & Tái Lập Xác Định",
+      "subtitle": "Sổ sự kiện chuỗi SHA-256 thống nhất giữa backtest, paper và Metal daemon",
+      "paperOnlyBadge": "Chỉ Paper · ADR-001",
+      "loading": "Đang tải dữ liệu đồng bộ thực thi...",
+      "loadError": "Không thể tải danh sách phiên thực thi",
+      "empty": "Chưa ghi nhận phiên thực thi xác định nào.",
+      "botLabel": "Bot",
+      "eventsLabel": "Sự kiện",
+      "tailHashLabel": "Mã băm cuối"
+    },
     "viewMode": {
       "label": "Chế độ hiển thị Dashboard",
       "all": "Toàn cảnh",

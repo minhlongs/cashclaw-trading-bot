@@ -126,6 +126,17 @@
     "v7Metrics": {
       "title": "V7 Multi-Pillar Quantitative HUD"
     },
+    "executionParity": {
+      "title": "Deterministic Execution Parity & Replay",
+      "subtitle": "Event-sourced SHA-256 run ledger across backtest, paper, and Metal runtimes",
+      "paperOnlyBadge": "Paper-Only · ADR-001",
+      "loading": "Loading parity telemetry...",
+      "loadError": "Unable to load parity runs",
+      "empty": "No deterministic execution runs recorded yet.",
+      "botLabel": "Bot",
+      "eventsLabel": "Events",
+      "tailHashLabel": "Tail Hash"
+    },
     "viewMode": {
       "label": "Dashboard view modes",
       "all": "All Overview",

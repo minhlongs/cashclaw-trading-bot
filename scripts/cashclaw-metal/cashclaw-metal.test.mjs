@@ -949,3 +949,55 @@ test('install.sh snapshots solana-desk-py into immutable release while excluding
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Nautilus Metal parity sink emits SHA-256 hash-chained JSONL RunEvents and enforces trading-state & stop gates', async () => {
+  const {
+    createMetalRunEventSink,
+    evaluateMetalStopTrigger,
+    evaluateMetalTradingStateGate,
+    mapWarPostureToTradingState,
+    recordPaperExecution,
+  } = await import('./paper-bot-daemon.mjs');
+  const { computeMetalRunEventHash } = await import('./nautilus-parity-sink.mjs');
+
+  assert.equal(mapWarPostureToTradingState('AN_BINH'), 'HALTED');
+  assert.equal(mapWarPostureToTradingState('THU_BINH'), 'REDUCING');
+  assert.equal(mapWarPostureToTradingState('TIEN_BINH'), 'ACTIVE');
+  assert.equal(mapWarPostureToTradingState('UNKNOWN'), 'HALTED');
+
+  assert.equal(evaluateMetalTradingStateGate('REDUCING', false).allowed, false);
+  assert.equal(evaluateMetalTradingStateGate('REDUCING', true).allowed, true);
+  assert.equal(evaluateMetalTradingStateGate('HALTED', true).allowed, false);
+
+  assert.equal(evaluateMetalStopTrigger({ side: 'LONG', stopPrice: 95 }, 94.5).triggered, true);
+  assert.equal(evaluateMetalStopTrigger({ side: 'SHORT', stopPrice: 105 }, 105.5).triggered, true);
+  assert.equal(evaluateMetalStopTrigger({ side: 'LONG', stopPrice: 95 }, 98).triggered, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-nautilus-jsonl-'));
+  try {
+    const jsonlPath = path.join(tmpDir, 'run-events.jsonl');
+    const sink = createMetalRunEventSink({ runId: 'metal-run-1', botId: 'cc-bp-a-ky-btc', filePath: jsonlPath });
+    sink.append({ eventType: 'RUN_STARTED', tsMs: 1_000, payload: { mode: 'paper_only' } });
+
+    const blocked = recordPaperExecution(null, {
+      bot: { id: 'cc-bp-a-ky-btc', pair: 'BTC/USDT' },
+      signal: { action: 'open_perp', qty: 0.1, tradingState: 'HALTED' },
+      ticker: { last: 50_000 },
+      stateStore: { positions: {} },
+      runEventSink: sink,
+    });
+    assert.equal(blocked.blocked, true);
+    assert.equal(blocked.reason, 'TRADING_STATE_HALTED');
+
+    const lines = fs.readFileSync(jsonlPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].seq, 1);
+    assert.equal(lines[1].seq, 2);
+    assert.equal(lines[1].prevHash, lines[0].eventHash);
+    assert.equal(lines[1].eventType, 'RISK_BLOCKED');
+    const { eventHash, ...base1 } = lines[1];
+    assert.equal(computeMetalRunEventHash(base1), eventHash);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
