@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Exchange as CCXTExchange } from 'ccxt';
 import { CCXTTransformer } from './client';
+import { createExchangeInstance, ADR_001_LIVE_LOCK_ERROR } from './client-factory';
+import { placeCCXTOrder, cancelCCXTOrder } from './client-order-ops';
 
 const mocks = vi.hoisted(() => ({
   fetchTicker: vi.fn(),
@@ -73,15 +76,47 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
     });
 
     it('throws for unsupported exchange', async () => {
-      const client = new CCXTTransformer({ exchange: 'nonexistent' });
+      const client = new CCXTTransformer({ exchange: 'nonexistent', sandbox: true });
       await expect(client.fetchTicker('nonexistent', 'BTC/USDT')).rejects.toThrow('Unsupported exchange');
+    });
+  });
+
+  describe('ADR-001 fail-closed live execution guard', () => {
+    it('blocks createExchangeInstance when sandbox is omitted or false', () => {
+      expect(() => createExchangeInstance({ exchange: 'binance' })).toThrow(ADR_001_LIVE_LOCK_ERROR);
+      expect(() => createExchangeInstance({ exchange: 'binance', sandbox: false })).toThrow(ADR_001_LIVE_LOCK_ERROR);
+    });
+
+    it('blocks CCXTTransformer methods when sandbox is not explicitly true', async () => {
+      const client = new CCXTTransformer({ exchange: 'binance' });
+      await expect(client.fetchTicker('binance', 'BTC/USDT')).rejects.toThrow(ADR_001_LIVE_LOCK_ERROR);
+      await expect(
+        client.placeOrder('binance', { symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 0.1, price: 50000 }),
+      ).rejects.toThrow(ADR_001_LIVE_LOCK_ERROR);
+      await expect(client.cancelOrder('binance', 'order-123', 'BTC/USDT')).rejects.toThrow(ADR_001_LIVE_LOCK_ERROR);
+      expect(mocks.createOrder).not.toHaveBeenCalled();
+      expect(mocks.cancelOrder).not.toHaveBeenCalled();
+    });
+
+    it('blocks direct placeCCXTOrder calls without sandbox flag', async () => {
+      const rawEx = { createOrder: mocks.createOrder } as unknown as CCXTExchange;
+      await expect(
+        placeCCXTOrder(rawEx, 'binance', { symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 0.1, price: 50000 }),
+      ).rejects.toThrow(ADR_001_LIVE_LOCK_ERROR);
+      expect(mocks.createOrder).not.toHaveBeenCalled();
+    });
+
+    it('blocks direct cancelCCXTOrder calls without sandbox flag (fail-closed, not swallowed)', async () => {
+      const rawEx = { cancelOrder: mocks.cancelOrder } as unknown as CCXTExchange;
+      await expect(cancelCCXTOrder(rawEx, 'order-123', 'BTC/USDT')).rejects.toThrow(ADR_001_LIVE_LOCK_ERROR);
+      expect(mocks.cancelOrder).not.toHaveBeenCalled();
     });
   });
 
   describe('fetchTicker', () => {
     it('transforms CCXT ticker to internal type', async () => {
       mocks.fetchTicker.mockResolvedValueOnce(rawTicker());
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.fetchTicker('binance', 'BTC/USDT');
 
       expect(result).toEqual({
@@ -99,14 +134,14 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
 
     it('returns the input symbol unchanged', async () => {
       mocks.fetchTicker.mockResolvedValueOnce(rawTicker({ symbol: 'WRONG' }));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.fetchTicker('binance', 'ETH/BTC');
       expect(result.symbol).toBe('ETH/BTC');
     });
 
     it('propagates fetchTicker errors', async () => {
       mocks.fetchTicker.mockRejectedValueOnce(new Error('Network timeout'));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       await expect(client.fetchTicker('binance', 'BTC/USDT')).rejects.toThrow('Network timeout');
     });
   });
@@ -114,7 +149,7 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
   describe('placeOrder', () => {
     it('transforms CCXT order to internal OrderResult type', async () => {
       mocks.createOrder.mockResolvedValueOnce(rawOrder());
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.placeOrder('binance', {
         symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 0.1, price: 50000,
       });
@@ -139,7 +174,7 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
 
     it('maps CCXT order statuses correctly', async () => {
       mocks.createOrder.mockResolvedValueOnce(rawOrder({ status: 'open', filled: 0 }));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.placeOrder('binance', {
         symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 0.1, price: 50000,
       });
@@ -148,7 +183,7 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
 
     it('handles order with no fee', async () => {
       mocks.createOrder.mockResolvedValueOnce(rawOrder({ fee: undefined }));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.placeOrder('binance', {
         symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 0.1, price: 50000,
       });
@@ -158,7 +193,7 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
 
     it('propagates order creation errors', async () => {
       mocks.createOrder.mockRejectedValueOnce(new Error('Insufficient balance'));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       await expect(
         client.placeOrder('binance', { symbol: 'BTC/USDT', side: 'buy', type: 'limit', quantity: 10, price: 50000 }),
       ).rejects.toThrow('Insufficient balance');
@@ -168,7 +203,7 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
   describe('cancelOrder', () => {
     it('cancels order and returns true on success', async () => {
       mocks.cancelOrder.mockResolvedValueOnce(undefined);
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.cancelOrder('binance', 'order-123', 'BTC/USDT');
       expect(result).toBe(true);
       expect(mocks.cancelOrder).toHaveBeenCalledWith('order-123', 'BTC/USDT');
@@ -176,7 +211,7 @@ describe('CCXTTransformer — constructor, ticker & order actions', () => {
 
     it('returns false on cancel failure', async () => {
       mocks.cancelOrder.mockRejectedValueOnce(new Error('Order not found'));
-      const client = new CCXTTransformer({ exchange: 'binance' });
+      const client = new CCXTTransformer({ exchange: 'binance', sandbox: true });
       const result = await client.cancelOrder('binance', 'bad-id', 'BTC/USDT');
       expect(result).toBe(false);
     });

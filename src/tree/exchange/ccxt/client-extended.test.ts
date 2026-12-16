@@ -39,12 +39,12 @@ vi.mock('@/lib/logger', () => ({
   }),
 }));
 
-const makeClient = () => new CCXTTransformer({ exchange: 'binance' });
+const makeClient = () => new CCXTTransformer({ exchange: 'binance', sandbox: true });
 
 describe('CCXTTransformer - extended coverage', () => {
   describe('getExchange (unsupported)', () => {
     it('throws for unsupported exchange', async () => {
-      const client = new CCXTTransformer({ exchange: 'unknown' });
+      const client = new CCXTTransformer({ exchange: 'unknown', sandbox: true });
       // getExchange is private; call via any public method to trigger it
       await expect(client.fetchTicker('unknown', 'BTC/USDT')).rejects.toThrow('Unsupported exchange: unknown');
     });
