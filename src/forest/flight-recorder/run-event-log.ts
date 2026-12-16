@@ -109,7 +109,7 @@ interface RawRunSummaryRow {
   readonly tail_hash: string;
 }
 
-const INSERT_RUN_EVENT_SQL = `INSERT OR IGNORE INTO execution_run_events
+const INSERT_RUN_EVENT_SQL = `INSERT INTO execution_run_events
   (run_id, seq, schema_version, bot_id, source_runtime, event_type, ts_ms, causation_id, payload_json, prev_hash, event_hash)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
@@ -159,7 +159,7 @@ export class D1RunEventStore {
   }
 
   public async listRecentRuns(limit = 20): Promise<readonly RunSummaryRecord[]> {
-    const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.trunc(limit))) : 20;
     const res = await this.db
       .prepare(
         `SELECT e.run_id, e.bot_id, e.source_runtime,

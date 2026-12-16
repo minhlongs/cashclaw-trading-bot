@@ -123,7 +123,10 @@ export function runSimulatedBacktest(opts: SimulatedBacktestOptions): SimulatedB
       open: c.open, high: c.high, low: c.low, close: c.close, volume: Math.max(1, c.volume),
     };
     bridge.setBarContext(bar, i);
-    const step = matching.stepBar(bar, () => {
+    let phase1Count = 0;
+    const step = matching.stepBar(bar, (ctx) => {
+      phase1Count = ctx.phase1Fills.length;
+      bridge.applySimulatedFills(ctx.phase1Fills);
       bridge.processEmulatorTick(c.close, closeMs);
       const ticker: Ticker = {
         symbol: config.symbol, last: c.close, bid: c.close, ask: c.close,
@@ -132,7 +135,8 @@ export function runSimulatedBacktest(opts: SimulatedBacktestOptions): SimulatedB
       strategy.onTicker(ticker);
       return bridge.drainPendingCommands();
     });
-    bridge.applySimulatedFills(step.fills);
+    bridge.reconcileRejectionsAndCancels(step.rejectedCommands, step.cancelledOrderIds, closeMs);
+    bridge.applySimulatedFills(step.fills.slice(phase1Count));
   }
 
   const endMs = clock.nowMs();

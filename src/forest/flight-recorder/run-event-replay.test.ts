@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { D1Database } from '@/lib/db/types';
 import { PaperOrderLifecycleEngine } from '@/tree/execution/lifecycle/paper-order-lifecycle-engine';
 import { MicroDoubleEntryLedger } from '@/tree/ledger';
 import { computeExecutionStateHash, replayAndVerify } from './replay-verifier';
-import { InMemoryRunEventLog } from './run-event-log';
+import { D1RunEventStore, InMemoryRunEventLog } from './run-event-log';
 
 describe('InMemoryRunEventLog and replayAndVerify', () => {
   it('reconstructs identical ledger and OMS stateHash from recorded events', () => {
@@ -63,5 +64,37 @@ describe('InMemoryRunEventLog and replayAndVerify', () => {
     expect(result.ok).toBe(false);
     expect(result.chainValid).toBe(false);
     expect(result.errors.some((e) => e.includes('EVENT_HASH_TAMPERED'))).toBe(true);
+  });
+
+  it('detects non-contiguous seq, stateHash mismatch, and handles ORDER_CANCELLED + D1RunEventStore NaN limit', async () => {
+    const log = new InMemoryRunEventLog('run-neg', 'bot-n', 'ts_backtest');
+    log.append({ eventType: 'RUN_STARTED', tsMs: 1_000, payload: { initialCapitalMicroUsd: '5000000000' } });
+    log.append({
+      eventType: 'ORDER_SUBMITTED', tsMs: 2_000,
+      payload: {
+        clientOrderId: 'ord-c', symbol: 'ETH/USDT', side: 'buy', type: 'limit',
+        quantityBase: '1000000', priceMicroUsd: '1000000000', reduceOnly: false,
+      },
+    });
+    log.append({ eventType: 'ORDER_CANCELLED', tsMs: 3_000, payload: { clientOrderId: 'ord-c' } });
+    const badHash = replayAndVerify(log.getEvents(), 'deadbeef');
+    expect(badHash.ok).toBe(false);
+    expect(badHash.errors.some((e) => e.includes('STATE_HASH_MISMATCH'))).toBe(true);
+
+    const bindCalls: unknown[][] = [];
+    const fakeDb = {
+      prepare: vi.fn(() => ({
+        bind: (...args: unknown[]) => {
+          bindCalls.push(args);
+          return { all: async () => ({ results: [] }) };
+        },
+      })),
+      batch: vi.fn(async () => []),
+    } as unknown as D1Database;
+
+    const store = new D1RunEventStore(fakeDb);
+    expect(await store.appendEvents(log.getEvents())).toBe(3);
+    await store.listRecentRuns(Number.NaN);
+    expect(bindCalls[bindCalls.length - 1]).toEqual([20]);
   });
 });

@@ -64,15 +64,17 @@ function replayOrderSubmitted(ev: RunEvent, lifecycle: PaperOrderLifecycleEngine
   const p = ev.payload;
   const qty = parseBigIntField(p, 'quantityBase');
   const price = parseBigIntField(p, 'priceMicroUsd');
-  if (!qty || !price || typeof p.clientOrderId !== 'string' || typeof p.symbol !== 'string') {
+  const validSide = p.side === 'buy' || p.side === 'sell';
+  const validType = p.type === 'market' || p.type === 'limit';
+  if (!qty || !price || !validSide || !validType || typeof p.clientOrderId !== 'string' || typeof p.symbol !== 'string') {
     errors.push(`seq ${ev.seq}: INVALID_ORDER_SUBMITTED_PAYLOAD`);
     return;
   }
   const res = lifecycle.submitOrder({
     idempotencyKey: p.clientOrderId,
     symbol: p.symbol,
-    side: p.side === 'sell' ? 'sell' : 'buy',
-    type: p.type === 'limit' ? 'limit' : 'market',
+    side: p.side as 'buy' | 'sell',
+    type: p.type as 'market' | 'limit',
     quantityBase: qty,
     priceMicroUsd: price,
     reduceOnly: Boolean(p.reduceOnly),
@@ -119,19 +121,35 @@ function replaySingleEvent(
   if (ev.eventType === 'ORDER_SUBMITTED') { replayOrderSubmitted(ev, lifecycle, errors); return null; }
   if (ev.eventType === 'ORDER_FILLED') { replayOrderFilled(ev, lifecycle, errors); return null; }
   if (ev.eventType === 'ORDER_CANCELLED' || ev.eventType === 'ORDER_REJECTED') {
-    if (typeof ev.payload.clientOrderId === 'string') {
-      const status = ev.eventType === 'ORDER_CANCELLED' ? 'cancelled' : 'rejected';
-      const res = lifecycle.applyOrderStatusEvent({
-        clientOrderId: ev.payload.clientOrderId, status, seq: ev.seq, timestampMs: ev.tsMs,
-      });
-      if (!res.ok) errors.push(`seq ${ev.seq}: ${res.error}`);
+    if (typeof ev.payload.clientOrderId !== 'string') {
+      errors.push(`seq ${ev.seq}: INVALID_ORDER_STATUS_PAYLOAD`);
+      return null;
     }
+    const status = ev.eventType === 'ORDER_CANCELLED' ? 'cancelled' : 'rejected';
+    const res = lifecycle.applyOrderStatusEvent({
+      clientOrderId: ev.payload.clientOrderId, status, seq: ev.seq, timestampMs: ev.tsMs,
+    });
+    if (!res.ok) errors.push(`seq ${ev.seq}: ${res.error}`);
     return null;
   }
   if (ev.eventType === 'RUN_COMPLETED' && typeof ev.payload.expectedStateHash === 'string') {
     return ev.payload.expectedStateHash;
   }
   return null;
+}
+
+function verifyEventChainLink(
+  ev: RunEvent, index: number, runId: string, botId: string, expectedPrev: string | null, lastTs: number, errors: string[],
+): boolean {
+  let valid = true;
+  if (ev.runId !== runId) { valid = false; errors.push(`seq ${ev.seq}: RUN_ID_MISMATCH`); }
+  if (ev.botId !== botId) { valid = false; errors.push(`seq ${ev.seq}: BOT_ID_MISMATCH`); }
+  if (ev.seq !== index + 1) { valid = false; errors.push(`seq ${ev.seq}: NON_CONTIGUOUS_SEQ (expected ${index + 1})`); }
+  if (index > 0 && ev.tsMs < lastTs) { valid = false; errors.push(`seq ${ev.seq}: NON_MONOTONIC_TS`); }
+  if (ev.prevHash !== expectedPrev) { valid = false; errors.push(`seq ${ev.seq}: PREV_HASH_MISMATCH`); }
+  const { eventHash, ...base } = ev;
+  if (computeRunEventHash(base) !== eventHash) { valid = false; errors.push(`seq ${ev.seq}: EVENT_HASH_TAMPERED`); }
+  return valid;
 }
 
 export function replayAndVerify(
@@ -146,11 +164,9 @@ export function replayAndVerify(
     };
   }
   const errors: string[] = [];
-  const runId = events[0].runId;
-  const botId = events[0].botId;
+  const { runId, botId } = events[0];
   const ledger = new MicroDoubleEntryLedger(botId);
   const lifecycle = new PaperOrderLifecycleEngine({ botId, ledger });
-
   let expectedPrev: string | null = null;
   let lastTs = 0;
   let chainValid = true;
@@ -158,13 +174,8 @@ export function replayAndVerify(
 
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
-    if (ev.runId !== runId) { chainValid = false; errors.push(`seq ${ev.seq}: RUN_ID_MISMATCH`); }
-    if (ev.seq !== i + 1) { chainValid = false; errors.push(`seq ${ev.seq}: NON_CONTIGUOUS_SEQ (expected ${i + 1})`); }
-    if (i > 0 && ev.tsMs < lastTs) { chainValid = false; errors.push(`seq ${ev.seq}: NON_MONOTONIC_TS`); }
-    if (ev.prevHash !== expectedPrev) { chainValid = false; errors.push(`seq ${ev.seq}: PREV_HASH_MISMATCH`); }
-    const { eventHash, ...base } = ev;
-    if (computeRunEventHash(base) !== eventHash) { chainValid = false; errors.push(`seq ${ev.seq}: EVENT_HASH_TAMPERED`); }
-    expectedPrev = eventHash;
+    if (!verifyEventChainLink(ev, i, runId, botId, expectedPrev, lastTs, errors)) chainValid = false;
+    expectedPrev = ev.eventHash;
     lastTs = ev.tsMs;
     const maybeHash = replaySingleEvent(ev, ledger, lifecycle, errors);
     if (maybeHash) recordedExpectedHash = maybeHash;
@@ -178,13 +189,7 @@ export function replayAndVerify(
   const openOrderCount = lifecycle.getAllOrders().filter((o) => o.state === 'open' || o.state === 'partially_filled').length;
   return {
     ok: chainValid && errors.length === 0,
-    runId,
-    eventCount: events.length,
-    chainValid,
-    stateHash,
-    expectedStateHash: targetHash,
-    ledgerEquityMicroUsd: ledger.getBalanceSheet().equityMicroUsd.toString(),
-    openOrderCount,
-    errors,
+    runId, eventCount: events.length, chainValid, stateHash, expectedStateHash: targetHash,
+    ledgerEquityMicroUsd: ledger.getBalanceSheet().equityMicroUsd.toString(), openOrderCount, errors,
   };
 }

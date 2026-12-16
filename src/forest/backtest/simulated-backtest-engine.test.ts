@@ -56,9 +56,21 @@ describe('SimulatedBacktestEngine parity and determinism', () => {
     });
     expect(res.total_trades).toBe(0);
     expect(res.replayVerification.ok).toBe(true);
-    if (res.riskBlockedCount > 0) {
-      expect(res.events.some((e) => e.eventType === 'RISK_BLOCKED')).toBe(true);
-    }
+    expect(res.riskBlockedCount).toBeGreaterThan(0);
+    expect(res.events.some((e) => e.eventType === 'RISK_BLOCKED')).toBe(true);
+  });
+
+  it('enforces real position exposure caps via CapitalProtectionEngine', () => {
+    const candles = makeCandles([100, 97, 94, 91, 88, 85]);
+    const res = runSimulatedBacktest({
+      config: { ...GRID_CONFIG, capitalPerLevelPct: 20, gridSpacingPct: 2 },
+      candles,
+      botId: 'bot-exp',
+      simulationSeed: 12,
+      protectionConfig: { maxSingleAssetWeightPct: 0.25 },
+    });
+    expect(res.riskBlockedCount).toBeGreaterThan(0);
+    expect(res.replayVerification.ok).toBe(true);
   });
 
   it('supports opt-in executionEngine: simulated on runBacktest while keeping legacy default intact', () => {
