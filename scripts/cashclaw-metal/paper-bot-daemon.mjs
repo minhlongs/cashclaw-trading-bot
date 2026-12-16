@@ -650,6 +650,19 @@ export function formatBotTelemetryReason({ role, sig, terrain, ticker, cfg }) {
   return sig?.reason || terrain?.reason || 'hold';
 }
 
+export function buildEmptyFleetTelemetry({ nowMs = Date.now(), recentClosed = [] } = {}) {
+  return {
+    updatedAtMs: nowMs,
+    posture: 'NO_BOTS_SEEDED',
+    killSwitchTriggered: false,
+    openMtmUsd: 0,
+    mtmDdPct: 0,
+    equityUsd: 0,
+    bots: [],
+    recentClosed: Array.isArray(recentClosed) ? recentClosed : [],
+  };
+}
+
 export function buildDaemonRunEventSink(stateDir, runId) {
   return createMetalRunEventSink({
     runId: runId || process.env.CASHCLAW_RUN_ID || `cashclaw-metal-${Date.now()}`,
@@ -756,6 +769,20 @@ async function main() {
         db.exec('PRAGMA busy_timeout = 3000;');
         const bots = db.prepare("SELECT * FROM bots WHERE status = 'paper_test' ORDER BY id ASC").all();
 
+        if (bots.length === 0) {
+          const now = Date.now();
+          const recentClosed = queryRecentClosedTrades(db, 10);
+          writeJsonAtomic(telemetryFile, buildEmptyFleetTelemetry({ nowMs: now, recentClosed }));
+          lastEquityUsd = 0;
+          lastMtmPnl = 0;
+          lastDrawdownPct = 0;
+          hb.ticks += 1;
+          hb.lastTickMs = now;
+          hb.lastStatus = 'no_bots_seeded';
+          hb.posture = 'NO_BOTS_SEEDED';
+          syncHeartbeatAndFleet();
+          console.warn(`[daemon] NO_BOTS_SEEDED — skipping war-posture & kill-switch evaluation (db=${binhPhapDbPath})`);
+        } else {
           const botContexts = [];
           let totalAllocated = 0;
           let totalRealized = 0;
@@ -963,6 +990,7 @@ async function main() {
           console.log(
             `[ticker] tick #${hb.ticks} ok — posture=${warPosture.mode} dd=${(warPosture.mtmDdPct * 100).toFixed(2)}% mtm=${totalOpenMtm >= 0 ? '+' : ''}$${totalOpenMtm.toFixed(2)} ${botTelemetry.map((b) => `${b.pair}=${b.last}(${b.terrain}/${b.spies})`).join(' ')} elapsedMs=${elapsedMs}`,
           );
+        }
         } catch (err) {
           hb.ticks += 1;
           hb.lastTickMs = Date.now();
