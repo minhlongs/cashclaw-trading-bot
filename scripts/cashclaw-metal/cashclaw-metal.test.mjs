@@ -868,6 +868,10 @@ test('cashclaw-metal solana CLI wrapper enforces non-custodial LIVE_TRADING_ENAB
   assert.equal(sanitized.SECRET_KEY, undefined);
   assert.equal(sanitized.SOLANA_RPC_URL, 'https://api.mainnet-beta.solana.com');
   assert.equal(sanitized.QWEN_BASE_URL, 'http://127.0.0.1:8091/v1');
+  assert.equal(sanitized.PYTHONDONTWRITEBYTECODE, '1');
+  const withState = buildSolanaEnv({}, { stateDir: '/tmp/cc-state', solanaDir: '/tmp/cc-sol' });
+  assert.equal(withState.SOLANA_DATA_DIR, path.join('/tmp/cc-state', 'solana-desk'));
+  assert.equal(withState.PYTHONPATH, '/tmp/cc-sol');
   assert.ok(SOLANA_SUBCOMMANDS.enter === 'enter.py' && SOLANA_SUBCOMMANDS.watch === 'watch.py');
 
   // 2. `cashclaw-metal solana --help` exits 0 with non-custodial help output
@@ -887,12 +891,14 @@ test('cashclaw-metal solana CLI wrapper enforces non-custodial LIVE_TRADING_ENAB
   assert.equal(watchHelpRes.status, 0);
   assert.match(watchHelpRes.stdout, /Continuous Solana DevWatch position watcher/);
 
-  // 4. Unknown / path-traversal subcommand fails closed with non-zero status
-  const badSubRes = spawnSync(process.execPath, [cliEntry, 'solana', '../../etc/passwd'], {
-    encoding: 'utf8',
-  });
-  assert.notEqual(badSubRes.status, 0);
-  assert.match(badSubRes.stderr, /unknown solana subcommand/);
+  // 4. Unknown / path-traversal / prototype-key subcommands fail closed with non-zero status
+  for (const badSub of ['../../etc/passwd', 'toString', '__proto__']) {
+    const badSubRes = spawnSync(process.execPath, [cliEntry, 'solana', badSub], {
+      encoding: 'utf8',
+    });
+    assert.notEqual(badSubRes.status, 0);
+    assert.match(badSubRes.stderr, /unknown solana subcommand/);
+  }
 
   // 5. `cashclaw-metal solana test` runs pytest suite cleanly
   const testRes = spawnSync(process.execPath, [cliEntry, 'solana', 'test', '-q'], {

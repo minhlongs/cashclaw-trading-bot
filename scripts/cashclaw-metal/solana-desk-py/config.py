@@ -153,11 +153,12 @@ def load_config(
 
     if config_path is not None:
         path = Path(config_path)
-        if path.is_file():
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("Config JSON must be an object")
-            merged.update(raw)
+        if not path.is_file():
+            raise FileNotFoundError(f"Config file not found: {path}")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Config JSON must be an object")
+        merged.update(raw)
 
     if overrides:
         merged.update(overrides)
@@ -184,6 +185,11 @@ def load_config(
         env_qwen = read_env("QWEN_BASE_URL")
         if env_qwen:
             merged["qwenBaseUrl"] = env_qwen
+
+    if "dataDir" not in merged:
+        env_data_dir = read_env("SOLANA_DATA_DIR")
+        if env_data_dir:
+            merged["dataDir"] = env_data_dir
 
     return DeskConfig(**merged)
 

@@ -2141,7 +2141,7 @@ export const SOLANA_SUBCOMMANDS = Object.freeze({
   book: 'book.py',
 });
 
-export function buildSolanaEnv(baseEnv = process.env) {
+export function buildSolanaEnv(baseEnv = process.env, opts = {}) {
   const env = { ...baseEnv };
   // ADR-001 PAPER_ONLY / non-custodial invariant: always force LIVE_TRADING_ENABLED=false
   // and strip any accidental wallet secret env vars before spawning Python.
@@ -2151,6 +2151,15 @@ export function buildSolanaEnv(baseEnv = process.env) {
     }
   }
   env.LIVE_TRADING_ENABLED = 'false';
+  env.PYTHONDONTWRITEBYTECODE = '1';
+  if (opts.stateDir && !env.SOLANA_DATA_DIR) {
+    env.SOLANA_DATA_DIR = path.join(opts.stateDir, 'solana-desk');
+  }
+  if (opts.solanaDir) {
+    env.PYTHONPATH = env.PYTHONPATH
+      ? `${opts.solanaDir}${path.delimiter}${env.PYTHONPATH}`
+      : opts.solanaDir;
+  }
   env.NO_PROXY = buildNoProxyValue(env.NO_PROXY);
   env.no_proxy = env.NO_PROXY;
   return env;
@@ -2194,12 +2203,14 @@ function cmdSolana(cfg, args = []) {
     return;
   }
 
-  const env = buildSolanaEnv(process.env);
+  const env = buildSolanaEnv(process.env, { stateDir: cfg.stateDir, solanaDir });
   let pyArgs;
+  let spawnCwd = process.cwd();
   if (sub === 'test') {
-    pyArgs = ['-m', 'pytest', 'tests', ...args.slice(1)];
+    pyArgs = ['-m', 'pytest', '-p', 'no:cacheprovider', path.join(solanaDir, 'tests'), ...args.slice(1)];
+    spawnCwd = solanaDir;
   } else {
-    const scriptName = SOLANA_SUBCOMMANDS[sub];
+    const scriptName = Object.hasOwn(SOLANA_SUBCOMMANDS, sub) ? SOLANA_SUBCOMMANDS[sub] : undefined;
     if (!scriptName) {
       console.error(`[cashclaw-metal] unknown solana subcommand: ${sub}`);
       printSolanaUsage();
@@ -2212,12 +2223,12 @@ function cmdSolana(cfg, args = []) {
       process.exitCode = 1;
       return;
     }
-    pyArgs = [scriptName, ...args.slice(1)];
+    pyArgs = [scriptPath, ...args.slice(1)];
   }
 
-  const res = spawnSync('python3', pyArgs, {
+  const res = spawnSync(pythonBin, pyArgs, {
     stdio: 'inherit',
-    cwd: solanaDir,
+    cwd: spawnCwd,
     env,
   });
   if (res.error) {
