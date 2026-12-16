@@ -31,7 +31,7 @@ export function ExecutionParityCard() {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const body = (await res.json()) as ParityApiResponse;
-        if (!cancelled && body.ok && body.data) {
+        if (!cancelled && body.ok && body.data && Array.isArray(body.data.runs)) {
           setRuns(body.data.runs);
         }
       } catch (err) {
