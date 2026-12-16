@@ -60,5 +60,11 @@ jobs:
       - name: Dead code check
         run: npx knip
 
+      - name: CashClaw Metal Kit, Hooks & Python Tests
+        run: |
+          if [ -f scripts/cashclaw-metal/cashclaw-metal.test.mjs ]; then node --test scripts/cashclaw-metal/cashclaw-metal.test.mjs; fi
+          if [ -f kits/cashclaw/hooks/cc-hook-tests.sh ]; then bash kits/cashclaw/hooks/cc-hook-tests.sh; fi
+          if [ -d scripts/cashclaw-metal/solana-desk-py/tests ]; then python3 -m pytest scripts/cashclaw-metal/solana-desk-py/tests; fi
+
       - name: Coverage check
         run: npm run test:coverage
