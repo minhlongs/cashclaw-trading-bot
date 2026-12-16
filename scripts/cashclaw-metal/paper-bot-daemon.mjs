@@ -98,13 +98,21 @@ export function emitFleetTelemetry(
     updatedAtMs: tsMs,
     paperOnly: true,
   };
+  let tmp = null;
   try {
     if (explicit) fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
     fs.renameSync(tmp, filePath);
     return { written: true, path: filePath, payload };
   } catch (err) {
+    if (tmp) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
     console.warn(`[daemon] fleet telemetry write skipped (${path.basename(filePath)}): ${err?.message || err}`);
     return { written: false, path: filePath, error: String(err?.message || err) };
   }

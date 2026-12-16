@@ -32,8 +32,16 @@ fi
 
 SHORT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "dev")"
 RELEASE_ID="${CASHCLAW_RELEASE_ID:-"${VERSION}-${SHORT_SHA}"}"
+if [[ ! "${RELEASE_ID}" =~ ^[A-Za-z0-9._-]+$ || "${RELEASE_ID}" == "." || "${RELEASE_ID}" == ".." ]]; then
+  echo "[cashclaw-metal] invalid RELEASE_ID: ${RELEASE_ID}" >&2
+  exit 1
+fi
 RELEASES_DIR="${DATA_HOME}/releases"
 RELEASE_DIR="${RELEASES_DIR}/${RELEASE_ID}"
+if [[ -e "${RELEASE_DIR}" ]]; then
+  RELEASE_ID="${RELEASE_ID}-${EPOCHSECONDS:-$(date +%s)}-$$"
+  RELEASE_DIR="${RELEASES_DIR}/${RELEASE_ID}"
+fi
 
 echo "[cashclaw-metal] repo:    ${REPO_ROOT}"
 echo "[cashclaw-metal] data:    ${DATA_HOME}"
@@ -74,9 +82,6 @@ cat > "${STAGE_DIR}/RELEASE_META.json" <<EOF
 }
 EOF
 
-if [[ -d "${RELEASE_DIR}" ]]; then
-  rm -rf "${RELEASE_DIR}"
-fi
 mv "${STAGE_DIR}" "${RELEASE_DIR}"
 
 # Atomically flip ${DATA_HOME}/current -> releases/${RELEASE_ID}

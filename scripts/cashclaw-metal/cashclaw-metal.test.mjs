@@ -5,7 +5,7 @@ import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import http from 'node:http';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { computeMetalServerPlan } from './hardware-profile.mjs';
 import { createMetalGatewayServer } from './metal-gateway.mjs';
@@ -24,6 +24,8 @@ import {
   renderLaunchAgentPlist,
   checkCloudflaredSocks5,
   emitStatusTelemetry,
+  ensureGitExcludeNeverIndex,
+  matchTickerProcsForConfig,
 } from './cashclaw-metal.mjs';
 import { computeCexWarPosture, computeHonestFillPrice, getVip0Fees, getNextFundingSettlementMs, AN_BINH_COOLDOWN_MS } from './binh-phap/cex-war-posture.mjs';
 import { classifyCexTerrain, evaluateCexFiveSpies } from './binh-phap/cex-terrain-spies.mjs';
@@ -697,4 +699,140 @@ test('Qwen4 regime advisor uses 100% static system prompt prefix for KV-cache hi
   assert.equal(payloadA.messages[0].content.includes('92100.5'), true);
   assert.equal(payloadB.messages[0].content.includes('185.12'), true);
   assert.notEqual(payloadA.messages[0].content, payloadB.messages[0].content);
+});
+
+test('install.sh rejects invalid CASHCLAW_RELEASE_ID and preserves prior release on same-ID reinstall', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-reinstall-test-'));
+  const dataHome = path.join(tmpDir, 'data-home');
+  const binDir = path.join(tmpDir, 'bin');
+  const installSh = path.join(__dirname, 'install.sh');
+  try {
+    // 1. Invalid CASHCLAW_RELEASE_ID values must fail non-zero
+    for (const badId of ['../state', '..', '.', 'bad/slash', 'bad space']) {
+      const res = spawnSync('/bin/bash', [installSh], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CASHCLAW_DATA_HOME: dataHome,
+          CASHCLAW_BIN_DIR: binDir,
+          CASHCLAW_RELEASE_ID: badId,
+        },
+      });
+      assert.notEqual(res.status, 0, `expected non-zero exit for invalid RELEASE_ID="${badId}"`);
+      assert.match(res.stderr, /invalid RELEASE_ID/);
+    }
+
+    // 2. First install with CASHCLAW_RELEASE_ID=0.1.0-same
+    execFileSync('/bin/bash', [installSh], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CASHCLAW_DATA_HOME: dataHome,
+        CASHCLAW_BIN_DIR: binDir,
+        CASHCLAW_RELEASE_ID: '0.1.0-same',
+      },
+    });
+    const relOrig = path.join(dataHome, 'releases', '0.1.0-same');
+    const sentinel = path.join(relOrig, 'SENTINEL.txt');
+    fs.writeFileSync(sentinel, 'keep-me\n');
+
+    // 3. Re-running with the exact same CASHCLAW_RELEASE_ID must preserve relOrig and flip current to a fresh dir
+    execFileSync('/bin/bash', [installSh], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CASHCLAW_DATA_HOME: dataHome,
+        CASHCLAW_BIN_DIR: binDir,
+        CASHCLAW_RELEASE_ID: '0.1.0-same',
+      },
+    });
+    assert.equal(fs.existsSync(sentinel), true, 'prior release dir must not be deleted in-place');
+    const newTarget = fs.readlinkSync(path.join(dataHome, 'current'));
+    assert.notEqual(newTarget, 'releases/0.1.0-same');
+    assert.match(newTarget, /^releases\/0\.1\.0-same-\d+-\d+$/);
+    const relNew = path.join(dataHome, newTarget);
+    assert.equal(fs.existsSync(path.join(relNew, 'RELEASE_META.json')), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ensureGitExcludeNeverIndex skips immutable release dirs without .git and doctor accepts RELEASE_META.json', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-immutable-doc-'));
+  const dataHome = path.join(tmpDir, 'data-home');
+  const binDir = path.join(tmpDir, 'bin');
+  const installSh = path.join(__dirname, 'install.sh');
+  try {
+    execFileSync('/bin/bash', [installSh], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CASHCLAW_DATA_HOME: dataHome,
+        CASHCLAW_BIN_DIR: binDir,
+        CASHCLAW_RELEASE_ID: '0.1.0-doc',
+      },
+    });
+    const releaseDir = path.join(dataHome, 'releases', '0.1.0-doc');
+    assert.equal(fs.existsSync(path.join(releaseDir, '.git')), false);
+
+    // ensureGitExcludeNeverIndex must NOT create .git inside an immutable release dir
+    const updated = ensureGitExcludeNeverIndex(releaseDir);
+    assert.equal(updated, false);
+    assert.equal(fs.existsSync(path.join(releaseDir, '.git')), false);
+
+    // Run `doctor --json` from the immutable current/ entry point (unset CASHCLAW_REPO_ROOT)
+    const env = {
+      ...process.env,
+      CASHCLAW_DATA_HOME: dataHome,
+      CASHCLAW_STATE_DIR: path.join(dataHome, 'state'),
+      CASHCLAW_BIN_DIR: binDir,
+    };
+    delete env.CASHCLAW_REPO_ROOT;
+    const currentEntry = path.join(dataHome, 'current', 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs');
+    const res = spawnSync(process.execPath, [currentEntry, 'doctor', '--json'], {
+      encoding: 'utf8',
+      cwd: tmpDir,
+      env,
+    });
+    const parsed = JSON.parse(res.stdout);
+    const repoRootCheck = parsed.checks.find((c) => c.name === 'repo-root');
+    const workerBuildCheck = parsed.checks.find((c) => c.name === 'worker-build');
+    assert.ok(repoRootCheck, 'repo-root check must be present');
+    assert.equal(repoRootCheck.ok, true, 'repo-root must pass when RELEASE_META.json exists');
+    assert.equal(repoRootCheck.level, 'ok');
+    assert.ok(workerBuildCheck, 'worker-build check must be present');
+    assert.notEqual(workerBuildCheck.level, 'fail', 'worker-build must be warn (non-fatal) in immutable release');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('matchTickerProcsForConfig finds daemon across release upgrades via pid, --state-dir, or --db-path', () => {
+  const cfg = {
+    repoRoot: '/data/releases/0.1.0-r2',
+    stateDir: '/data/state',
+    binhPhapDb: '/data/state/binh-phap.sqlite',
+    paths: {
+      tickerScript: '/data/releases/0.1.0-r2/scripts/cashclaw-metal/paper-bot-daemon.mjs',
+    },
+  };
+  const procs = [
+    {
+      pid: 1001,
+      command: 'node /data/releases/0.1.0-r1/scripts/cashclaw-metal/paper-bot-daemon.mjs --db-path /data/state/binh-phap.sqlite --state-dir /data/state',
+    },
+    {
+      pid: 1002,
+      command: 'node /other/releases/0.1.0-r1/scripts/cashclaw-metal/paper-bot-daemon.mjs --db-path /other/state/binh-phap.sqlite --state-dir /other/state',
+    },
+    {
+      pid: 1003,
+      command: 'node /legacy/paper-bot-daemon.mjs',
+    },
+  ];
+  const matched = matchTickerProcsForConfig(procs, cfg, 1003);
+  assert.deepEqual(
+    matched.map((p) => p.pid),
+    [1001, 1003],
+  );
 });

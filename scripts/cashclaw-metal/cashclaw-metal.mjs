@@ -197,17 +197,21 @@ function touchNeverIndex(dir, create = true) {
   }
 }
 
-function ensureGitExcludeNeverIndex(repoRoot) {
+export function ensureGitExcludeNeverIndex(repoRoot) {
   try {
-    const excludeDir = path.join(repoRoot, '.git', 'info');
+    const gitPath = repoRoot ? path.join(repoRoot, '.git') : '';
+    if (!gitPath || !fs.existsSync(gitPath) || !fs.statSync(gitPath).isDirectory()) return false;
+    const excludeDir = path.join(gitPath, 'info');
     const excludeFile = path.join(excludeDir, 'exclude');
     fs.mkdirSync(excludeDir, { recursive: true });
     const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
     if (!existing.split('\n').includes('.metadata_never_index')) {
       fs.appendFileSync(excludeFile, `${existing && !existing.endsWith('\n') ? '\n' : ''}.metadata_never_index\n`);
     }
+    return true;
   } catch {
     // Non-fatal.
+    return false;
   }
 }
 
@@ -985,18 +989,46 @@ async function startApp(cfg, { quiet = false } = {}) {
   );
 }
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function matchTickerProcsForConfig(procs, cfg, pidFromFile = null) {
+  if (!Array.isArray(procs)) return null;
+  const stateDirRe = cfg.stateDir ? new RegExp(`--state-dir\\s+${escapeRegex(cfg.stateDir)}(?:\\s|$)`) : null;
+  const dbPathRe = cfg.binhPhapDb ? new RegExp(`--db-path\\s+${escapeRegex(cfg.binhPhapDb)}(?:\\s|$)`) : null;
+  const tickerScriptRe = cfg.paths?.tickerScript ? new RegExp(`${escapeRegex(cfg.paths.tickerScript)}\\b`) : null;
+  const repoAnchoredRe = cfg.repoRoot ? new RegExp(`${escapeRegex(cfg.repoRoot)}(?:/|\\s|$)`) : null;
+  return procs.filter((p) => {
+    if (pidFromFile && p.pid === pidFromFile) return true;
+    const cmd = String(p.command || '');
+    if (stateDirRe && stateDirRe.test(cmd)) return true;
+    if (dbPathRe && dbPathRe.test(cmd)) return true;
+    if (tickerScriptRe && tickerScriptRe.test(cmd)) return true;
+    if (repoAnchoredRe && repoAnchoredRe.test(cmd)) return true;
+    return false;
+  });
+}
+
+function findRunningTickerProcs(cfg) {
+  const all = listProcsByRegex(/(?:paper-bot-daemon|local-cron-ticker)\.mjs\b/);
+  if (all === null) return null;
+  const pidFromFile = cfg.paths?.tickerPid ? readPidFile(cfg.paths.tickerPid) : null;
+  return matchTickerProcsForConfig(all, cfg, pidFromFile);
+}
+
 async function startTicker(cfg, { quiet = false } = {}) {
-  // Scope the match to THIS repo's ticker script (finding 10): a bare
-  // /local-cron-ticker\.mjs/ would also match tickers from other checkouts,
-  // and a stale heartbeat here would kill them.
-  const tickerScriptRe = new RegExp(
-    `${cfg.paths.tickerScript.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
-  );
-  const running = listProcsByRegex(tickerScriptRe);
+  // Match existing paper-bot-daemon.mjs processes by ticker.pid and/or
+  // --state-dir / --db-path rather than only the versioned SCRIPT_DIR path so
+  // release upgrades never leave an older release's daemon mutating SQLite
+  // alongside the new release.
+  const running = findRunningTickerProcs(cfg);
   if (running === null) {
     throw new Error('ps failed after 3 attempts — cannot verify whether a ticker is already running; refusing to spawn (fail closed).');
   }
+  const currentScriptRe = new RegExp(`${escapeRegex(cfg.paths.tickerScript)}\\b`);
   if (running.length > 0) {
+    const allCurrentRelease = running.every((p) => currentScriptRe.test(String(p.command || '')));
     // Guard against stale heartbeat false-positives: a live ticker refreshes
     // ticker-heartbeat.json every tick (<= interval + tick timeout). If the heartbeat
     // is missing or older than 2x interval, the match is not a functioning ticker.
@@ -1007,11 +1039,16 @@ async function startTicker(cfg, { quiet = false } = {}) {
       hb = null;
     }
     const fresh = hb && Date.now() - Number(hb.lastTickMs || hb.startedAtMs || 0) < 700_000;
-    if (fresh) {
+    if (fresh && allCurrentRelease && running.length === 1) {
       if (!quiet) console.log(`[cashclaw-metal] ticker already running (pid ${running[0].pid})`);
       return running[0].pid;
     }
-    console.log(`[cashclaw-metal] ticker match pid ${running[0].pid} has stale heartbeat — restarting`);
+    const reason = !allCurrentRelease
+      ? 'running from a different release path — upgrading'
+      : running.length > 1
+        ? `duplicate ticker instances (${running.map((p) => p.pid).join(', ')}) — consolidating`
+        : 'stale heartbeat — restarting';
+    console.log(`[cashclaw-metal] ticker pid ${running[0].pid} ${reason}`);
     for (const p of running) {
       try {
         process.kill(p.pid, 'SIGTERM');
@@ -1019,7 +1056,19 @@ async function startTicker(cfg, { quiet = false } = {}) {
         // ignore
       }
     }
-    await sleep(500);
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && running.some((p) => isPidAlive(p.pid))) {
+      await sleep(100);
+    }
+    for (const p of running) {
+      if (isPidAlive(p.pid)) {
+        try {
+          process.kill(p.pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
   const args = [
     cfg.paths.tickerScript,
@@ -1252,17 +1301,14 @@ async function cmdStop(cfg) {
   if (killPidFile(cfg, cfg.paths.tickerPid, 'ticker', /(?:paper-bot-daemon|local-cron-ticker)\.mjs\b/) && tickerPidFromFile) {
     stoppedTickerPids.push(tickerPidFromFile);
   }
-  const repoEscaped = cfg.repoRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const repoAnchoredRe = new RegExp(`${repoEscaped}(?:/|\\s|$)`);
-  for (const p of listProcsByRegex(/(?:paper-bot-daemon|local-cron-ticker)\.mjs\b/) || []) {
-    if (repoAnchoredRe.test(p.command)) {
-      try {
-        process.kill(p.pid, 'SIGTERM');
-        stoppedTickerPids.push(p.pid);
-        console.log(`[cashclaw-metal] stopped ticker (pid ${p.pid})`);
-      } catch {
-        // ignore
-      }
+  for (const p of findRunningTickerProcs(cfg) || []) {
+    if (stoppedTickerPids.includes(p.pid)) continue;
+    try {
+      process.kill(p.pid, 'SIGTERM');
+      stoppedTickerPids.push(p.pid);
+      console.log(`[cashclaw-metal] stopped ticker (pid ${p.pid})`);
+    } catch {
+      // ignore
     }
   }
   if (stoppedTickerPids.length > 0) {
@@ -1417,7 +1463,7 @@ async function collectStatus(cfg) {
   }
   const appUp = await probeAppHealth(cfg);
   const appProcs = listProcsByRegex(/local-app-runner\.mjs\b/) || [];
-  const tickerProcs = listProcsByRegex(/(?:paper-bot-daemon|local-cron-ticker)\.mjs\b/) || [];
+  const tickerProcs = findRunningTickerProcs(cfg) || [];
   let heartbeat = null;
   try {
     heartbeat = JSON.parse(fs.readFileSync(path.join(cfg.stateDir, 'ticker-heartbeat.json'), 'utf8'));
@@ -1718,7 +1764,7 @@ async function cmdDoctor(cfg, opts = {}) {
   add('node-version', Number(process.versions.node.split('.')[0]) >= 22, `node ${process.versions.node} (node:sqlite needs >= 22)`);
 
   const workerJs = path.join(cfg.repoRoot, '.open-next', 'worker.js');
-  add('worker-build', fs.existsSync(workerJs), workerJs);
+  add('worker-build', fs.existsSync(workerJs), workerJs, 'warn');
   add('wrangler', fs.existsSync(path.join(cfg.repoRoot, 'node_modules', '.bin', 'wrangler')), 'node_modules/.bin/wrangler', 'warn');
 
   const d1 = await d1Status(cfg);
@@ -1731,7 +1777,11 @@ async function cmdDoctor(cfg, opts = {}) {
   add('api-key', fs.existsSync(cfg.apiKeyFile), cfg.apiKeyFile, 'warn');
   const deskCheck = verifyDeskSettings(cfg);
   add('desk-settings', deskCheck.ok, deskCheck.detail, 'fail');
-  add('repo-root', Boolean(cfg.repoRoot) && fs.existsSync(path.join(cfg.repoRoot, 'wrangler.jsonc')), cfg.repoRoot);
+  const hasValidRoot =
+    Boolean(cfg.repoRoot) &&
+    (fs.existsSync(path.join(cfg.repoRoot, 'RELEASE_META.json')) ||
+      fs.existsSync(path.join(cfg.repoRoot, 'wrangler.jsonc')));
+  add('repo-root', hasValidRoot, cfg.repoRoot);
 
   const fails = checks.filter((c) => !c.ok && c.level === 'fail');
   const warns = checks.filter((c) => !c.ok && c.level === 'warn');
@@ -1943,7 +1993,7 @@ function cmdSetup(cfg) {
     `  launchd   : ${launchd.skipped ? 'SKIPPED (template missing)' : launchd.ok ? `${LAUNCHD_LABEL} loaded (24/7 KeepAlive)` : 'FAILED (see warning above)'}`,
   );
   console.log(`  desk shell: CLAUDE_CONFIG_DIR=${path.join(cfg.dataHome, 'claude-config')} claude`);
-  console.log('  next      : cashclaw-metal doctor && cashclaw-metal d1 migrate && cashclaw-metal start');
+  console.log('  next      : cashclaw-metal doctor && cashclaw-metal seed-bots --profile=A && cashclaw-metal start');
 }
 
 function cmdGate(cfg) {
