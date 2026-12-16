@@ -26,6 +26,8 @@ import {
   emitStatusTelemetry,
   ensureGitExcludeNeverIndex,
   matchTickerProcsForConfig,
+  buildSolanaEnv,
+  SOLANA_SUBCOMMANDS,
 } from './cashclaw-metal.mjs';
 import { computeCexWarPosture, computeHonestFillPrice, getVip0Fees, getNextFundingSettlementMs, AN_BINH_COOLDOWN_MS } from './binh-phap/cex-war-posture.mjs';
 import { classifyCexTerrain, evaluateCexFiveSpies } from './binh-phap/cex-terrain-spies.mjs';
@@ -507,7 +509,13 @@ test('immutable release install creates releases/<ver>-<sha>, flips current/ ato
     assert.equal(fs.existsSync(path.join(rel1, 'kits', 'cashclaw', 'kit.yaml')), true);
     assert.equal(fs.existsSync(path.join(rel1, 'RELEASE_META.json')), true);
     assert.equal(fs.existsSync(path.join(rel1, '.git')), false);
-    assert.equal(fs.existsSync(path.join(rel1, 'scripts', 'cashclaw-metal', 'solana-desk-py')), false);
+    const solanaRel = path.join(rel1, 'scripts', 'cashclaw-metal', 'solana-desk-py');
+    assert.equal(fs.existsSync(path.join(solanaRel, 'config.py')), true);
+    assert.equal(fs.existsSync(path.join(solanaRel, 'enter.py')), true);
+    assert.equal(fs.existsSync(path.join(solanaRel, 'solana-guard-config.schema.json')), true);
+    assert.equal(fs.existsSync(path.join(solanaRel, '__pycache__')), false);
+    assert.equal(fs.existsSync(path.join(solanaRel, '.pytest_cache')), false);
+    assert.equal(fs.existsSync(path.join(solanaRel, '.venv')), false);
 
     const currentLink = path.join(dataHome, 'current');
     assert.equal(fs.lstatSync(currentLink).isSymbolicLink(), true);
@@ -835,4 +843,103 @@ test('matchTickerProcsForConfig finds daemon across release upgrades via pid, --
     matched.map((p) => p.pid),
     [1001, 1003],
   );
+});
+
+test('cashclaw-metal solana CLI wrapper enforces non-custodial LIVE_TRADING_ENABLED=false, supports --help/watch/test, and rejects unknown subcommands', () => {
+  const cliEntry = path.join(__dirname, 'cashclaw-metal.mjs');
+
+  // 1. buildSolanaEnv enforces LIVE_TRADING_ENABLED=false and strips wallet secret env vars
+  const sanitized = buildSolanaEnv({
+    PATH: process.env.PATH,
+    LIVE_TRADING_ENABLED: 'true',
+    SOLANA_PRIVATE_KEY: 'super-secret',
+    WALLET_SEED_PHRASE: 'twelve words',
+    MNEMONIC: 'abandon',
+    KEYPAIR_PATH: '/tmp/kp.json',
+    SECRET_KEY: 'hidden',
+    SOLANA_RPC_URL: 'https://api.mainnet-beta.solana.com',
+    QWEN_BASE_URL: 'http://127.0.0.1:8091/v1',
+  });
+  assert.equal(sanitized.LIVE_TRADING_ENABLED, 'false');
+  assert.equal(sanitized.SOLANA_PRIVATE_KEY, undefined);
+  assert.equal(sanitized.WALLET_SEED_PHRASE, undefined);
+  assert.equal(sanitized.MNEMONIC, undefined);
+  assert.equal(sanitized.KEYPAIR_PATH, undefined);
+  assert.equal(sanitized.SECRET_KEY, undefined);
+  assert.equal(sanitized.SOLANA_RPC_URL, 'https://api.mainnet-beta.solana.com');
+  assert.equal(sanitized.QWEN_BASE_URL, 'http://127.0.0.1:8091/v1');
+  assert.ok(SOLANA_SUBCOMMANDS.enter === 'enter.py' && SOLANA_SUBCOMMANDS.watch === 'watch.py');
+
+  // 2. `cashclaw-metal solana --help` exits 0 with non-custodial help output
+  const helpRes = spawnSync(process.execPath, [cliEntry, 'solana', '--help'], {
+    encoding: 'utf8',
+    env: { ...process.env, LIVE_TRADING_ENABLED: 'true' },
+  });
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /LIVE_TRADING_ENABLED=false/);
+  assert.match(helpRes.stdout, /enter <mint>/);
+  assert.match(helpRes.stdout, /test \[pytest-args/);
+
+  // 3. `cashclaw-metal solana watch --help` forwards args safely to watch.py
+  const watchHelpRes = spawnSync(process.execPath, [cliEntry, 'solana', 'watch', '--help'], {
+    encoding: 'utf8',
+  });
+  assert.equal(watchHelpRes.status, 0);
+  assert.match(watchHelpRes.stdout, /Continuous Solana DevWatch position watcher/);
+
+  // 4. Unknown / path-traversal subcommand fails closed with non-zero status
+  const badSubRes = spawnSync(process.execPath, [cliEntry, 'solana', '../../etc/passwd'], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(badSubRes.status, 0);
+  assert.match(badSubRes.stderr, /unknown solana subcommand/);
+
+  // 5. `cashclaw-metal solana test` runs pytest suite cleanly
+  const testRes = spawnSync(process.execPath, [cliEntry, 'solana', 'test', '-q'], {
+    encoding: 'utf8',
+  });
+  assert.equal(testRes.status, 0, testRes.stdout + testRes.stderr);
+  assert.match(testRes.stdout, /43 passed/);
+});
+
+test('install.sh snapshots solana-desk-py into immutable release while excluding Python caches', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-solana-rel-'));
+  const dataHome = path.join(tmpDir, 'data-home');
+  const binDir = path.join(tmpDir, 'bin');
+  const installSh = path.join(__dirname, 'install.sh');
+  try {
+    execFileSync('/bin/bash', [installSh], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CASHCLAW_DATA_HOME: dataHome,
+        CASHCLAW_BIN_DIR: binDir,
+        CASHCLAW_RELEASE_ID: '0.1.0-solana',
+      },
+    });
+    const relSolana = path.join(dataHome, 'releases', '0.1.0-solana', 'scripts', 'cashclaw-metal', 'solana-desk-py');
+    assert.equal(fs.existsSync(path.join(relSolana, 'README.md')), true);
+    assert.equal(fs.existsSync(path.join(relSolana, 'watch.py')), true);
+    assert.equal(fs.existsSync(path.join(relSolana, 'tests', 'test_solana_desk.py')), true);
+
+    // Recursively verify zero __pycache__, .pytest_cache, .venv, or *.pyc leaked into the release
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        assert.notEqual(entry.name, '__pycache__', `found __pycache__ in ${dir}`);
+        assert.notEqual(entry.name, '.pytest_cache', `found .pytest_cache in ${dir}`);
+        assert.notEqual(entry.name, '.venv', `found .venv in ${dir}`);
+        assert.equal(entry.name.endsWith('.pyc'), false, `found .pyc file ${entry.name} in ${dir}`);
+        if (entry.isDirectory()) walk(path.join(dir, entry.name));
+      }
+    };
+    walk(relSolana);
+
+    // Verify `solana --help` works from the installed immutable current/ entrypoint
+    const currentEntry = path.join(dataHome, 'current', 'scripts', 'cashclaw-metal', 'cashclaw-metal.mjs');
+    const res = spawnSync(process.execPath, [currentEntry, 'solana', '--help'], { encoding: 'utf8' });
+    assert.equal(res.status, 0);
+    assert.match(res.stdout, /LIVE_TRADING_ENABLED=false/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
