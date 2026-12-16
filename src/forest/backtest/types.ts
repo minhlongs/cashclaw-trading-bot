@@ -57,4 +57,6 @@ export interface RunBacktestOptions {
   slippagePct?: number;
   initialCapital?: number;
   botId: string;
+  executionEngine?: 'legacy' | 'simulated';
+  simulationSeed?: number;
 }

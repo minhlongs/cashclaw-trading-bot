@@ -109,9 +109,9 @@ function wrapSqliteAsD1(sqlite: SqliteDatabaseSyncLike): D1DatabaseLike {
 }
 
 describe('Phase E: Actual Local Wrangler D1 Validation, Sentinels & P2 Symmetric Fencing', () => {
-  it('validates canonical manifest reproducibility across pre/post 0017, 0018, and 0019 stages and full diff coverage', () => {
+  it('validates canonical manifest reproducibility across pre/post 0017, 0018, 0019, and 0020 stages and full diff coverage', () => {
     const manifest = buildCanonicalMigrationManifest(MIGRATIONS_DIR, { includeSnapshots: true });
-    expect(manifest.totalMigrations).toBe(19);
+    expect(manifest.totalMigrations).toBe(20);
     expect(manifest.duplicatePrefixes).toEqual([]);
     for (const entry of manifest.entries) {
       expect(entry.reproducible).toBe(true);
@@ -159,7 +159,7 @@ describe('Phase E: Actual Local Wrangler D1 Validation, Sentinels & P2 Symmetric
       const resFull = preflightDatabaseForMainMigrations(fullSqlite);
       expect(resFull.safeToApplyMainMigrations).toBe(true);
       expect(resFull.status).toBe('SAFE_SUPPORTED_LINEAGE');
-      expect(resFull.observedStage).toBe('post_0019');
+      expect(resFull.observedStage).toBe('post_0020');
       expect(resFull.pendingMigrations).toEqual([]);
 
       // 2. Main lineage pending 0018 (0001..0017 applied via Wrangler D1 using a temp migrations subset? -> simulate on actual D1 sqlite)

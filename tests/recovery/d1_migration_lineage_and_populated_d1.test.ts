@@ -157,7 +157,7 @@ describe('D1 Migration Lineage, Collision Proof, Populated Fixtures A-E & Backup
       // Preflight passes cleanly on main-lineage DB
       const preflight = preflightDatabaseForMainMigrations(sqliteFile);
       expect(preflight.safeToApplyMainMigrations).toBe(true);
-      expect(preflight.appliedMigrations.length).toBe(19);
+      expect(preflight.appliedMigrations.length).toBe(20);
 
       // Phase 5 Backup & Restore Drill: seed ledger data -> backup (using SQLite VACUUM INTO for clean snapshot) -> mutate -> restore -> verify exact hashes
       const seedSql = path.join(tmpDir, 'seed.sql');
