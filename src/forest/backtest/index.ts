@@ -6,3 +6,4 @@ export type { ExtendedBacktestMetrics } from './metrics-types';
 export type { BacktestTrade, BacktestEquityPoint, BacktestResult, RunBacktestOptions } from './types';
 // Fill type used by extended metrics
 export type { Fill } from './paper-exchange';
+export { runSimulatedBacktest, type SimulatedBacktestOptions, type SimulatedBacktestResult } from './simulated-backtest-engine';

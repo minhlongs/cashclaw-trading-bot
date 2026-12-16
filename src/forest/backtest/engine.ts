@@ -9,11 +9,15 @@ import { VolatilityDcaStrategy } from '@/tree/bot/strategies/volatility-dca';
 import type { BacktestResult, RunBacktestOptions } from './types';
 import { PaperExchange } from './paper-exchange';
 import { buildTradesFromFills, buildEquity, computeSharpe } from './metrics';
+import { runSimulatedBacktest } from './simulated-backtest-engine';
 
 export type { BacktestTrade, BacktestEquityPoint, BacktestResult, RunBacktestOptions } from './types';
 
 /** Run a deterministic backtest over historical OHLCV candles. */
 export function runBacktest(opts: RunBacktestOptions): BacktestResult {
+  if (opts.executionEngine === 'simulated') {
+    return runSimulatedBacktest(opts);
+  }
   const { config, candles, feePct = 0.1, slippagePct = 0.05, initialCapital, botId } = opts;
   const capital = initialCapital ?? config.capital;
 

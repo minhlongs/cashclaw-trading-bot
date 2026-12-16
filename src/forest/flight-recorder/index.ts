@@ -7,6 +7,21 @@ import type { D1Database } from '@/lib/db/types';
 
 export { appendAudit, ensureAuditLedgerSchema } from './audit-ledger';
 export type { AuditEntry, LedgerTail } from './audit-ledger';
+export {
+  RUN_EVENT_SCHEMA_VERSION,
+  RunEventSchema,
+  RunEventTypeSchema,
+  RunSourceRuntimeSchema,
+  type AppendRunEventInput,
+  type ReplayVerificationResult,
+  type RunEvent,
+  type RunEventType,
+  type RunSourceRuntime,
+  type RunSummaryRecord,
+} from './run-event-types';
+export { computeRunEventHash, D1RunEventStore, InMemoryRunEventLog } from './run-event-log';
+export { computeExecutionStateHash, replayAndVerify } from './replay-verifier';
+import { D1RunEventStore } from './run-event-log';
  
 import type { BotRecord, NewBotInput, NewTickInput, NewFillInput } from './flight-recorder-types';
 import { formatBotRow } from './flight-recorder-helpers';
@@ -71,6 +86,11 @@ export class FlightRecorder {
     if (!db) return null;
     const row = await db.prepare('SELECT * FROM bots WHERE id = ?').bind(botId).first();
     return row ? formatBotRow(row as Record<string, unknown>) : null;
+  }
+
+  getRunEventStore(): D1RunEventStore | null {
+    const db = this.ensureDb();
+    return db ? new D1RunEventStore(db) : null;
   }
 }
 
