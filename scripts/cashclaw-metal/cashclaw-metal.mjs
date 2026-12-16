@@ -29,6 +29,7 @@
  *   cashclaw-metal bench [--runs=N] [--max-tokens=N]
  *                                         TTFT + decode tok/s benchmark through gateway :8093
  *   cashclaw-metal supervise              (launchd-only) keep the stack alive; never run by hand
+ *   cashclaw-metal solana <subcommand>    Standalone Python Solana DevWatch desk (non-custodial, paper-only)
  *   cashclaw-metal ui                     Open the local app on :8787
  *
  * Env overrides: CASHCLAW_DATA_HOME, CASHCLAW_STATE_DIR, CASHCLAW_REPO_ROOT, CASHCLAW_BIN_DIR,
@@ -2129,6 +2130,116 @@ async function cmdUi(cfg) {
 }
 
 // ---------------------------------------------------------------------------
+// solana — standalone Python Solana DevWatch desk wrapper (100% non-custodial)
+// ---------------------------------------------------------------------------
+export const SOLANA_SUBCOMMANDS = Object.freeze({
+  enter: 'enter.py',
+  scan: 'scan.py',
+  watch: 'watch.py',
+  pulse: 'pulse.py',
+  report: 'report.py',
+  book: 'book.py',
+});
+
+export function buildSolanaEnv(baseEnv = process.env, opts = {}) {
+  const env = { ...baseEnv };
+  // ADR-001 PAPER_ONLY / non-custodial invariant: always force LIVE_TRADING_ENABLED=false
+  // and strip any accidental wallet secret env vars before spawning Python.
+  for (const key of Object.keys(env)) {
+    if (/(?:PRIVATE_KEY|SECRET_KEY|SEED_PHRASE|MNEMONIC|KEYPAIR)/i.test(key)) {
+      delete env[key];
+    }
+  }
+  env.LIVE_TRADING_ENABLED = 'false';
+  env.PYTHONDONTWRITEBYTECODE = '1';
+  if (opts.stateDir && !env.SOLANA_DATA_DIR) {
+    env.SOLANA_DATA_DIR = path.join(opts.stateDir, 'solana-desk');
+  }
+  if (opts.solanaDir) {
+    env.PYTHONPATH = env.PYTHONPATH
+      ? `${opts.solanaDir}${path.delimiter}${env.PYTHONPATH}`
+      : opts.solanaDir;
+  }
+  env.NO_PROXY = buildNoProxyValue(env.NO_PROXY);
+  env.no_proxy = env.NO_PROXY;
+  return env;
+}
+
+function printSolanaUsage() {
+  console.log(`cashclaw-metal solana — Standalone Python Solana DevWatch Desk (100% non-custodial, LIVE_TRADING_ENABLED=false)
+
+Usage: cashclaw-metal solana <subcommand> [args...]
+
+Subcommands:
+  enter <mint>                      Screen a single Solana mint (paper mode by default)
+  scan                              Discover $0/day DexScreener Solana leads
+  watch [--config PATH] [--max-ticks N]
+                                    Run continuous watcher (SIGTERM to stop cleanly)
+  pulse                             Run social/on-chain pulse check ($0/day local Qwen4 default)
+  report                            Print REA scorecard
+  book <track-add|track-close> ...  Manual HITL paper/tracking book helpers
+  test [pytest-args...]             Run Solana desk unit tests (python3 -m pytest tests)
+  --help                            Show this help message`);
+}
+
+function cmdSolana(cfg, args = []) {
+  const sub = args[0];
+  if (!sub || sub === '--help' || sub === '-h' || sub === 'help') {
+    printSolanaUsage();
+    return;
+  }
+
+  const solanaDir = path.join(SCRIPT_DIR, 'solana-desk-py');
+  if (!fs.existsSync(solanaDir)) {
+    console.error(`[cashclaw-metal] solana-desk-py not found at ${solanaDir}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const pythonBin = whichSync('python3', [cfg.binDir, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']);
+  if (!pythonBin) {
+    console.error('[cashclaw-metal] python3 not found on PATH — install Python 3 to run `cashclaw-metal solana`');
+    process.exitCode = 1;
+    return;
+  }
+
+  const env = buildSolanaEnv(process.env, { stateDir: cfg.stateDir, solanaDir });
+  let pyArgs;
+  let spawnCwd = process.cwd();
+  if (sub === 'test') {
+    pyArgs = ['-m', 'pytest', '-p', 'no:cacheprovider', path.join(solanaDir, 'tests'), ...args.slice(1)];
+    spawnCwd = solanaDir;
+  } else {
+    const scriptName = Object.hasOwn(SOLANA_SUBCOMMANDS, sub) ? SOLANA_SUBCOMMANDS[sub] : undefined;
+    if (!scriptName) {
+      console.error(`[cashclaw-metal] unknown solana subcommand: ${sub}`);
+      printSolanaUsage();
+      process.exitCode = 1;
+      return;
+    }
+    const scriptPath = path.join(solanaDir, scriptName);
+    if (!fs.existsSync(scriptPath)) {
+      console.error(`[cashclaw-metal] solana script not found: ${scriptPath}`);
+      process.exitCode = 1;
+      return;
+    }
+    pyArgs = [scriptPath, ...args.slice(1)];
+  }
+
+  const res = spawnSync(pythonBin, pyArgs, {
+    stdio: 'inherit',
+    cwd: spawnCwd,
+    env,
+  });
+  if (res.error) {
+    console.error(`[cashclaw-metal] failed to run python3: ${res.error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+  process.exitCode = res.status ?? 1;
+}
+
+// ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
 function printUsage() {
@@ -2158,6 +2269,8 @@ Commands:
   bench [--runs=N] [--max-tokens=N]
                       TTFT + decode tok/s benchmark through gateway :8093
   supervise           (launchd) keep backend/gateway/app/ticker alive; do not run by hand
+  solana <enter|scan|watch|pulse|report|book|test|--help>
+                      Run standalone Python Solana DevWatch desk (100% non-custodial, LIVE_TRADING_ENABLED=false)
   ui                  Open the local app on :8787`);
 }
 
@@ -2242,6 +2355,9 @@ async function main() {
       break;
     case 'supervise':
       await cmdSupervise(cfg);
+      break;
+    case 'solana':
+      cmdSolana(cfg, rest);
       break;
     case 'ui':
       await cmdUi(cfg);

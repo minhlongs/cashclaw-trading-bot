@@ -6,8 +6,9 @@
 #      releases/, state/, claude-config/, desk-workspace/.
 #   2. Creates an immutable release snapshot under:
 #        ${CASHCLAW_DATA_HOME}/releases/<version>-<short-sha>/
-#      containing scripts/cashclaw-metal/ and kits/cashclaw/ (excluding .git,
-#      node_modules, __pycache__, solana-desk-py).
+#      containing scripts/cashclaw-metal/ (including solana-desk-py/) and
+#      kits/cashclaw/ (excluding .git, node_modules, __pycache__, .pytest_cache,
+#      *.pyc, .venv).
 #   3. Atomically updates symlink:
 #        ${CASHCLAW_DATA_HOME}/current -> releases/<version>-<short-sha>
 #   4. Points ${CASHCLAW_BIN_DIR}/cashclaw-metal to:
@@ -66,7 +67,9 @@ tar \
   --exclude='.git' \
   --exclude='node_modules' \
   --exclude='__pycache__' \
-  --exclude='solana-desk-py' \
+  --exclude='.pytest_cache' \
+  --exclude='*.pyc' \
+  --exclude='.venv' \
   -cf - -C "${REPO_ROOT}" "${TAR_TARGETS[@]}" | tar -xf - -C "${STAGE_DIR}"
 
 chmod +x "${STAGE_DIR}/scripts/cashclaw-metal"/*.mjs "${STAGE_DIR}/scripts/cashclaw-metal"/*.ts "${STAGE_DIR}/scripts/cashclaw-metal/install.sh" 2>/dev/null || true
