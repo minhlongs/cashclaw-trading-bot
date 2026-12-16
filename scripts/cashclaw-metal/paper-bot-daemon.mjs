@@ -36,6 +36,19 @@ import {
   evaluateChinhCarry2Leg,
   evaluateKyPerp2Way4h,
 } from './binh-phap/cex-ky-chinh-strategies.mjs';
+import {
+  createMetalRunEventSink,
+  evaluateMetalStopTrigger,
+  evaluateMetalTradingStateGate,
+  mapWarPostureToTradingState,
+} from './nautilus-parity-sink.mjs';
+
+export {
+  createMetalRunEventSink,
+  evaluateMetalStopTrigger,
+  evaluateMetalTradingStateGate,
+  mapWarPostureToTradingState,
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const VALID_REGIMES = new Set(['ranging', 'trending', 'high_vol_halt']);
@@ -380,8 +393,23 @@ export function computePositionMtmUsd(pos, ticker) {
 /**
  * Atomic D1 persistence for Binh Pháp v2 paper executions (Honest VIP-0 fill prices, basis & fees).
  */
-export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2, stateStore }) {
+export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2, stateStore, runEventSink = null }) {
   const now = Date.now();
+  if (signal?.tradingState) {
+    const reduceOnly = String(signal.action ?? '').startsWith('close_');
+    const gate = evaluateMetalTradingStateGate(signal.tradingState, reduceOnly);
+    if (!gate.allowed) {
+      if (runEventSink) {
+        runEventSink.append({
+          eventType: 'RISK_BLOCKED',
+          tsMs: now,
+          causationId: bot.id,
+          payload: { action: signal.action, tradingState: signal.tradingState, reason: gate.reason },
+        });
+      }
+      return { realizedDelta: 0, blocked: true, reason: gate.reason };
+    }
+  }
   const prev = stateStore.positions[bot.id] || null;
   const qty = Number(signal?.qty ?? prev?.qty ?? 0);
   const lastPx = Number(ticker?.last ?? 0);
