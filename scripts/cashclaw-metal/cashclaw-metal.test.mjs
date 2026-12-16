@@ -19,6 +19,7 @@ import {
   buildRegimeAdvisorPayload,
   emitFleetTelemetry,
   buildDaemonRunEventSink,
+  buildEmptyFleetTelemetry,
 } from './paper-bot-daemon.mjs';
 import { resolveBinhPhapDbPath, openBinhPhapDb } from './binh-phap-db.mjs';
 import {
@@ -1097,5 +1098,27 @@ test('buildDaemonRunEventSink creates and appends nautilus-run-events.jsonl with
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('empty-bots guard returns NO_BOTS_SEEDED telemetry and runs before computeCexWarPosture', () => {
+  const sampleClosed = [{ id: 'tr_1', symbol: 'BTC/USDT', pnlUsd: 12.5 }];
+  const telemetry = buildEmptyFleetTelemetry({ nowMs: 1_700_000_000_000, recentClosed: sampleClosed });
+  assert.deepEqual(telemetry, {
+    updatedAtMs: 1_700_000_000_000,
+    posture: 'NO_BOTS_SEEDED',
+    killSwitchTriggered: false,
+    openMtmUsd: 0,
+    mtmDdPct: 0,
+    equityUsd: 0,
+    bots: [],
+    recentClosed: sampleClosed,
+  });
+
+  const daemonSrc = fs.readFileSync(path.join(__dirname, 'paper-bot-daemon.mjs'), 'utf8');
+  const guardIdx = daemonSrc.indexOf('if (bots.length === 0)');
+  const warPostureIdx = daemonSrc.indexOf('computeCexWarPosture({');
+  assert.ok(guardIdx > 0, 'paper-bot-daemon.mjs must guard bots.length === 0');
+  assert.ok(warPostureIdx > 0, 'paper-bot-daemon.mjs must call computeCexWarPosture');
+  assert.ok(guardIdx < warPostureIdx, 'bots.length === 0 guard must execute before computeCexWarPosture');
 });
 
