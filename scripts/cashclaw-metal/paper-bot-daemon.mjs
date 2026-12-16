@@ -611,6 +611,45 @@ export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2,
   return { realizedDelta: 0 };
 }
 
+export function queryRecentClosedTrades(db, limit = 10) {
+  try {
+    const rows = db.prepare(
+      `SELECT id, bot_id, pair, side, entry_price, exit_price, quantity, pnl, fee, opened_at, closed_at
+       FROM trades
+       WHERE closed_at IS NOT NULL
+       ORDER BY closed_at DESC
+       LIMIT ?`,
+    ).all(limit);
+    return rows.map((r) => ({
+      id: r.id,
+      botId: r.bot_id,
+      symbol: r.pair,
+      side: r.side,
+      qty: Number(r.quantity ?? 0),
+      entryPrice: Number(r.entry_price ?? 0),
+      exitPrice: r.exit_price != null ? Number(r.exit_price) : null,
+      pnlUsd: Math.round(Number(r.pnl ?? 0) * 100) / 100,
+      feeUsd: Math.round(Number(r.fee ?? 0) * 10_000) / 10_000,
+      openedAtMs: Number(r.opened_at ?? 0),
+      closedAtMs: Number(r.closed_at ?? 0),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function formatBotTelemetryReason({ role, sig, terrain, ticker, cfg }) {
+  if (role === 'chinh_carry_2leg') {
+    if (sig?.reason) return sig.reason;
+    const hurdleBps = Number(cfg?.carryHurdleBps ?? 1500);
+    const carryBps = Math.round(Number(ticker?.annualCarryBps ?? 0));
+    return carryBps >= hurdleBps
+      ? `carry=${carryBps}bps >= ${hurdleBps}bps (await 3p persistence)`
+      : `carry=${carryBps}bps < ${hurdleBps}bps hurdle`;
+  }
+  return sig?.reason || terrain?.reason || 'hold';
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repoRoot = path.resolve(args['repo-root'] || process.env.CASHCLAW_REPO_ROOT || process.cwd());
@@ -619,6 +658,7 @@ async function main() {
       process.env.CASHCLAW_STATE_DIR ||
       path.join(process.env.CASHCLAW_DATA_HOME || path.join(os.homedir(), '.local', 'share', 'cashclaw-metal'), 'state'),
   );
+  const runEventSink = createMetalRunEventSink({ stateDir });
   const binhPhapDbPath = resolveBinhPhapDbPath({ dbPath: args['db-path'], stateDir });
   const intervalMs = Math.max(10, Number(args['interval-sec']) || 30) * 1000;
   const advisorIntervalMs = Math.max(300, Number(args['advisor-interval-sec']) || 1200) * 1000;
@@ -853,7 +893,15 @@ async function main() {
 
             let realizedDelta = 0;
             if (sig) {
-              const execRes = recordPaperExecution(db, { bot, signal: sig, ticker, slippageBps: slipBps, stateStore });
+              const tradingState = mapWarPostureToTradingState(warPosture.mode);
+              const execRes = recordPaperExecution(db, {
+                bot,
+                signal: { ...sig, tradingState },
+                ticker,
+                slippageBps: slipBps,
+                stateStore,
+                runEventSink,
+              });
               realizedDelta = execRes.realizedDelta;
               writeJsonAtomic(stateFile, stateStore);
             }
@@ -874,12 +922,13 @@ async function main() {
               terrain: terrain.terrain,
               spies: `${fiveSpies.score}/5`,
               mtmUsd: Math.round(mtm * 100) / 100,
-              reason: terrain.reason,
+              reason: formatBotTelemetryReason({ role, sig, terrain, ticker, cfg }),
             });
           }
 
           if (snapList.length > 0) advisorSnapshot = snapList;
           writeJsonAtomic(stateFile, stateStore);
+          const recentClosed = queryRecentClosedTrades(db, 10);
           writeJsonAtomic(telemetryFile, {
             updatedAtMs: Date.now(),
             posture: warPosture.mode,
@@ -888,6 +937,7 @@ async function main() {
             mtmDdPct: Math.round(warPosture.mtmDdPct * 10_000) / 100,
             equityUsd: Math.round(equityUsd * 100) / 100,
             bots: botTelemetry,
+            recentClosed,
           });
 
           const elapsedMs = Date.now() - t0;
