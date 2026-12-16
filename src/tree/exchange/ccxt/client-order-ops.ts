@@ -11,8 +11,10 @@ export interface CCXTOrderOpOptions {
 }
 
 function resolveSandboxFlag(ex: CCXTExchange, options?: CCXTOrderOpOptions): boolean | undefined {
+  const exSandbox = (ex as unknown as { sandbox?: boolean }).sandbox;
+  if (exSandbox === false) return false;
   if (typeof options?.sandbox === 'boolean') return options.sandbox;
-  return (ex as unknown as { sandbox?: boolean }).sandbox;
+  return exSandbox;
 }
 
 export async function placeCCXTOrder(
