@@ -18,6 +18,7 @@ import {
   REGIME_ADVISOR_SYSTEM_PROMPT,
   buildRegimeAdvisorPayload,
   emitFleetTelemetry,
+  buildDaemonRunEventSink,
 } from './paper-bot-daemon.mjs';
 import { resolveBinhPhapDbPath, openBinhPhapDb } from './binh-phap-db.mjs';
 import {
@@ -1074,6 +1075,27 @@ test('paper-bot-daemon queryRecentClosedTrades and formatBotTelemetryReason retu
     assert.equal(closed[1].pnlUsd, 95.12);
   } finally {
     db.close();
+  }
+});
+
+test('buildDaemonRunEventSink creates and appends nautilus-run-events.jsonl without INVALID_RUN_ID', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-runevent-sink-'));
+  try {
+    const sink = buildDaemonRunEventSink(tmpDir);
+    const ev = sink.append({ eventType: 'DAEMON_BOOT', tsMs: Date.now(), payload: { mode: 'paper' } });
+    assert.equal(ev.botId, 'cashclaw-fleet');
+    assert.ok(ev.runId.length > 0);
+    assert.equal(ev.seq, 1);
+
+    const logPath = path.join(tmpDir, 'nautilus-run-events.jsonl');
+    assert.equal(fs.existsSync(logPath), true);
+    const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 1);
+    const parsed = JSON.parse(lines[0]);
+    assert.equal(parsed.eventType, 'DAEMON_BOOT');
+    assert.equal(parsed.botId, 'cashclaw-fleet');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

@@ -650,6 +650,14 @@ export function formatBotTelemetryReason({ role, sig, terrain, ticker, cfg }) {
   return sig?.reason || terrain?.reason || 'hold';
 }
 
+export function buildDaemonRunEventSink(stateDir, runId) {
+  return createMetalRunEventSink({
+    runId: runId || process.env.CASHCLAW_RUN_ID || `cashclaw-metal-${Date.now()}`,
+    botId: 'cashclaw-fleet',
+    filePath: path.join(stateDir, 'nautilus-run-events.jsonl'),
+  });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repoRoot = path.resolve(args['repo-root'] || process.env.CASHCLAW_REPO_ROOT || process.cwd());
@@ -658,7 +666,7 @@ async function main() {
       process.env.CASHCLAW_STATE_DIR ||
       path.join(process.env.CASHCLAW_DATA_HOME || path.join(os.homedir(), '.local', 'share', 'cashclaw-metal'), 'state'),
   );
-  const runEventSink = createMetalRunEventSink({ stateDir });
+  const runEventSink = buildDaemonRunEventSink(stateDir);
   const binhPhapDbPath = resolveBinhPhapDbPath({ dbPath: args['db-path'], stateDir });
   const intervalMs = Math.max(10, Number(args['interval-sec']) || 30) * 1000;
   const advisorIntervalMs = Math.max(300, Number(args['advisor-interval-sec']) || 1200) * 1000;
