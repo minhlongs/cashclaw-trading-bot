@@ -20,6 +20,15 @@ import {
 } from './protection-core-gates';
 import { buildProtectionDecision } from './protection-decision-helpers';
 import { ProtectionStateTracker, type ProtectionEngineStateSnapshot } from './protection-state-tracker';
+import {
+  evaluatePreTradeTradingStateAndRate,
+  StrategyCommandRateLimiter,
+  type CommandRateKind,
+  type CommandRateLimitMap,
+  type RateLimitConfig,
+  type RateLimitDecision,
+  type TradingState,
+} from './trading-state-and-rate-guards';
 import type {
   GlobalKillSwitchMode,
   LedgerSnapshot,
@@ -34,6 +43,8 @@ import type {
 export class CapitalProtectionEngine {
   private readonly config: ProtectionEngineConfig;
   private readonly state = new ProtectionStateTracker();
+  private tradingState: TradingState = 'ACTIVE';
+  private rateLimiter: StrategyCommandRateLimiter | null = null;
 
   public constructor(configOverrides: Partial<ProtectionEngineConfig> = {}, bootLedger?: LedgerSnapshot) {
     this.config = resolveProtectionConfig(configOverrides);
@@ -67,6 +78,8 @@ export class CapitalProtectionEngine {
   }
 
   public evaluatePreTrade(order: PreTradeOrderCandidate, context: ProtectionTickContext): ProtectionDecision {
+    const stateOrRateBlock = evaluatePreTradeTradingStateAndRate(this.tradingState, this.rateLimiter, order, context.nowMs);
+    if (stateOrRateBlock) return stateOrRateBlock;
     if (this.state.globalKillSwitchActive) {
       return evaluateGlobalKillSwitchGate(context, this.state, this.config, order);
     }
@@ -157,6 +170,25 @@ export class CapitalProtectionEngine {
     this.state.emergencyHaltLatched = false;
     this.state.emergencyHaltReason = null;
     return true;
+  }
+
+  public setTradingState(state: TradingState): void {
+    this.tradingState = state;
+  }
+
+  public getTradingState(): TradingState {
+    return this.tradingState;
+  }
+
+  public setCommandRateLimits(config: RateLimitConfig | CommandRateLimitMap | null): void {
+    this.rateLimiter = config ? new StrategyCommandRateLimiter(config) : null;
+  }
+
+  public checkCommandRateLimit(strategyId: string, kind: CommandRateKind, nowMs: number): RateLimitDecision {
+    if (!this.rateLimiter) {
+      return { allowed: true, remainingTokens: Number.POSITIVE_INFINITY, retryAfterMs: 0, reason: 'RATE_LIMIT_UNCONFIGURED' };
+    }
+    return this.rateLimiter.consume(strategyId, kind, nowMs);
   }
 
   public getStateSnapshot(): ProtectionEngineStateSnapshot {

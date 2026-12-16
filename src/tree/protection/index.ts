@@ -98,3 +98,14 @@ export type {
   TailStressSummary,
 } from './tail-stress-types';
 export { buildReduceOnlyTwapPlan, isBookSafeForTwap, type TwapUnwindPlan } from './twap-unwind-planner';
+export {
+  evaluateTradingStateGate,
+  StrategyCommandRateLimiter,
+  type CommandRateKind,
+  type CommandRateLimitMap,
+  type RateLimitConfig,
+  type RateLimitDecision,
+  type TokenBucketSnapshot,
+  type TradingState,
+  type TradingStateGateResult,
+} from './trading-state-and-rate-guards';
