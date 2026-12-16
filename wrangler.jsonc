@@ -16,12 +16,12 @@
 			"service": "cashclaw-trading-bot"
 		}
 	],
-	// D1 database — cashclaw-db (provisioned 2026-08-13)
+	// D1 database — cashclaw-db (provisioned 2026-12-16 on Workers Paid account)
 	"d1_databases": [
 		{
 			"binding": "DB",
 			"database_name": "cashclaw-db",
-			"database_id": "c054f5a3-e7b9-42f0-88eb-dfffc4f8feae"
+			"database_id": "ad2d480a-ba39-49d4-98d5-1dff322dd827"
 		}
 	],
 	// R2 + Images bindings removed 2026-12-14 (issue #88): zero callers in src/,
