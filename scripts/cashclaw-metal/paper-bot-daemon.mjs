@@ -396,18 +396,22 @@ export function computePositionMtmUsd(pos, ticker) {
 export function recordPaperExecution(db, { bot, signal, ticker, slippageBps = 2, stateStore, runEventSink = null }) {
   const now = Date.now();
   if (signal?.tradingState) {
-    const reduceOnly = String(signal.action ?? '').startsWith('close_');
-    const gate = evaluateMetalTradingStateGate(signal.tradingState, reduceOnly);
-    if (!gate.allowed) {
-      if (runEventSink) {
-        runEventSink.append({
-          eventType: 'RISK_BLOCKED',
-          tsMs: now,
-          causationId: bot.id,
-          payload: { action: signal.action, tradingState: signal.tradingState, reason: gate.reason },
-        });
+    const action = String(signal.action ?? '');
+    const isHousekeeping = action === 'accrue_funding' || action === 'update_trail';
+    const reduceOnly = action.startsWith('close_');
+    if (!isHousekeeping) {
+      const gate = evaluateMetalTradingStateGate(signal.tradingState, reduceOnly);
+      if (!gate.allowed) {
+        if (runEventSink) {
+          runEventSink.append({
+            eventType: 'RISK_BLOCKED',
+            tsMs: now,
+            causationId: bot.id,
+            payload: { action: signal.action, tradingState: signal.tradingState, reason: gate.reason },
+          });
+        }
+        return { realizedDelta: 0, blocked: true, reason: gate.reason };
       }
-      return { realizedDelta: 0, blocked: true, reason: gate.reason };
     }
   }
   const prev = stateStore.positions[bot.id] || null;
@@ -671,6 +675,73 @@ export function buildDaemonRunEventSink(stateDir, runId) {
   });
 }
 
+/**
+ * Selects the action signal for a single bot tick.
+ * Evaluates strategy stop-loss / exit logic BEFORE 8h funding accrual so overdue
+ * funding can never starve risk-reducing closes.
+ */
+export function selectBotTickSignal({
+  role,
+  cfg,
+  bot,
+  ticker,
+  candles4h,
+  recentCarryBps,
+  terrain,
+  fiveSpies,
+  warPosture,
+  pos,
+  lastSlAtMs = 0,
+  botEquity,
+  onClosedBar = false,
+  nowMs = Date.now(),
+}) {
+  const strategySig = role === 'chinh_carry_2leg'
+    ? evaluateChinhCarry2Leg({
+        cfg: { ...cfg, capitalAllocated: bot.capital_allocated },
+        ticker,
+        recentCarryBps,
+        terrain,
+        warPosture,
+        position: pos,
+        equityUsd: botEquity,
+        nowMs,
+      })
+    : evaluateKyPerp2Way4h({
+        cfg: { ...cfg, capitalAllocated: bot.capital_allocated, minSpyScore: ticker.crossVenueMid ? 2 : 1 },
+        ticker,
+        candles4h,
+        terrain,
+        fiveSpies,
+        warPosture,
+        position: pos,
+        lastSlAtMs,
+        equityUsd: botEquity,
+        onClosedBar,
+        nowMs,
+      });
+
+  if (strategySig && String(strategySig.action ?? '').startsWith('close_')) {
+    return strategySig;
+  }
+
+  if (pos && pos.mode === 'perp' && pos.nextFundingMs && nowMs >= pos.nextFundingMs) {
+    const rate8h = Number.isFinite(ticker.fundingRate8h)
+      ? ticker.fundingRate8h
+      : ticker.annualCarryBps / (3 * 365 * 10_000);
+    const perpPx = ticker.perpLast || ticker.last;
+    const pay = pos.qty * perpPx * rate8h * (pos.side === 'short' ? 1 : -1);
+    return {
+      action: 'accrue_funding',
+      paymentUsd: pay,
+      nextFundingMs: getNextFundingSettlementMs(nowMs),
+      reason: `ky-perp-8h-funding ${pay >= 0 ? '+' : ''}$${pay.toFixed(2)}`,
+    };
+  }
+
+  return strategySig;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const repoRoot = path.resolve(args['repo-root'] || process.env.CASHCLAW_REPO_ROOT || process.cwd());
@@ -887,43 +958,22 @@ async function main() {
             const botEquity = Math.max(100, Number(bot.capital_allocated ?? 10_000) + Number(bot.total_pnl ?? 0) + mtm);
             let sig = null;
             if (isFreshTicker) {
-              // Settle exact 00/08/16 UTC 8h funding for open Perp Kỳ Binh positions (parity with backtest)
-              if (pos && pos.mode === 'perp' && pos.nextFundingMs && Date.now() >= pos.nextFundingMs) {
-                const rate8h = Number.isFinite(ticker.fundingRate8h)
-                  ? ticker.fundingRate8h
-                  : ticker.annualCarryBps / (3 * 365 * 10_000);
-                const perpPx = ticker.perpLast || ticker.last;
-                const pay = pos.qty * perpPx * rate8h * (pos.side === 'short' ? 1 : -1);
-                sig = {
-                  action: 'accrue_funding',
-                  paymentUsd: pay,
-                  nextFundingMs: getNextFundingSettlementMs(Date.now()),
-                  reason: `ky-perp-8h-funding ${pay >= 0 ? '+' : ''}$${pay.toFixed(2)}`,
-                };
-              } else {
-                sig = role === 'chinh_carry_2leg'
-                  ? evaluateChinhCarry2Leg({
-                      cfg: { ...cfg, capitalAllocated: bot.capital_allocated },
-                      ticker,
-                      recentCarryBps: stateStore.recentCarryBps[bot.id] || [],
-                      terrain,
-                      warPosture,
-                      position: pos,
-                      equityUsd: botEquity,
-                    })
-                  : evaluateKyPerp2Way4h({
-                      cfg: { ...cfg, capitalAllocated: bot.capital_allocated, minSpyScore: ticker.crossVenueMid ? 2 : 1 },
-                      ticker,
-                      candles4h,
-                      terrain,
-                      fiveSpies,
-                      warPosture,
-                      position: pos,
-                      lastSlAtMs: stateStore.lastSlAtMs[bot.id] || 0,
-                      equityUsd: botEquity,
-                      onClosedBar,
-                    });
-              }
+              sig = selectBotTickSignal({
+                role,
+                cfg,
+                bot,
+                ticker,
+                candles4h,
+                recentCarryBps: stateStore.recentCarryBps[bot.id] || [],
+                terrain,
+                fiveSpies,
+                warPosture,
+                pos,
+                lastSlAtMs: stateStore.lastSlAtMs[bot.id] || 0,
+                botEquity,
+                onClosedBar,
+                nowMs: Date.now(),
+              });
             }
 
             let realizedDelta = 0;

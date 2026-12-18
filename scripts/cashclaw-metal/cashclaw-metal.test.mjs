@@ -969,7 +969,8 @@ test('Nautilus Metal parity sink emits SHA-256 hash-chained JSONL RunEvents and 
 
   assert.equal(evaluateMetalTradingStateGate('REDUCING', false).allowed, false);
   assert.equal(evaluateMetalTradingStateGate('REDUCING', true).allowed, true);
-  assert.equal(evaluateMetalTradingStateGate('HALTED', true).allowed, false);
+  assert.equal(evaluateMetalTradingStateGate('HALTED', false).allowed, false);
+  assert.equal(evaluateMetalTradingStateGate('HALTED', true).allowed, true);
 
   assert.equal(evaluateMetalStopTrigger({ side: 'LONG', stopPrice: 95 }, 94.5).triggered, true);
   assert.equal(evaluateMetalStopTrigger({ side: 'SHORT', stopPrice: 105 }, 105.5).triggered, true);
@@ -1120,5 +1121,158 @@ test('empty-bots guard returns NO_BOTS_SEEDED telemetry and runs before computeC
   assert.ok(guardIdx > 0, 'paper-bot-daemon.mjs must guard bots.length === 0');
   assert.ok(warPostureIdx > 0, 'paper-bot-daemon.mjs must call computeCexWarPosture');
   assert.ok(guardIdx < warPostureIdx, 'bots.length === 0 guard must execute before computeCexWarPosture');
+});
+
+test('WarPosture enum mapping, HALTED reduceOnly/funding unblock, and SL priority over overdue funding', async () => {
+  const {
+    mapWarPostureToTradingState,
+    evaluateMetalTradingStateGate,
+    recordPaperExecution,
+    selectBotTickSignal,
+  } = await import('./paper-bot-daemon.mjs');
+  const { ensureBinhPhapSchema } = await import('./binh-phap-db.mjs');
+
+  // 1. All 4 cex-war-posture.mjs modes + legacy aliases map deterministically
+  assert.equal(mapWarPostureToTradingState('TONG_CONG'), 'ACTIVE');
+  assert.equal(mapWarPostureToTradingState('CHINH_CHIEN'), 'ACTIVE');
+  assert.equal(mapWarPostureToTradingState('TIEN_BINH'), 'ACTIVE');
+  assert.equal(mapWarPostureToTradingState('TAN_CONG'), 'ACTIVE');
+  assert.equal(mapWarPostureToTradingState('ACTIVE'), 'ACTIVE');
+  assert.equal(mapWarPostureToTradingState('PHONG_NGU'), 'REDUCING');
+  assert.equal(mapWarPostureToTradingState('THU_BINH'), 'REDUCING');
+  assert.equal(mapWarPostureToTradingState('REDUCING'), 'REDUCING');
+  assert.equal(mapWarPostureToTradingState('AN_BINH'), 'HALTED');
+  assert.equal(mapWarPostureToTradingState('HALTED'), 'HALTED');
+
+  // 2. Gate allows reduceOnly under HALTED & REDUCING, blocks new entries under both
+  assert.equal(evaluateMetalTradingStateGate('ACTIVE', false).allowed, true);
+  assert.equal(evaluateMetalTradingStateGate('REDUCING', false).allowed, false);
+  assert.equal(evaluateMetalTradingStateGate('REDUCING', true).allowed, true);
+  assert.equal(evaluateMetalTradingStateGate('HALTED', false).allowed, false);
+  assert.equal(evaluateMetalTradingStateGate('HALTED', true).allowed, true);
+
+  // 3. recordPaperExecution under AN_BINH/HALTED: blocks open_perp, allows accrue_funding, update_trail, and close_perp
+  const db = new DatabaseSync(':memory:');
+  try {
+    ensureBinhPhapSchema(db);
+    db.prepare(
+      `INSERT INTO bots (id, user_id, name, strategy, pair, exchange, status, config_json, capital_allocated, capital_used, total_pnl, win_count, loss_count, max_drawdown, total_trades, started_at, created_at, updated_at)
+       VALUES ('cc-bp-a-ky-btc', 'usr_local_paper', 'Ky BTC', 'trend', 'BTC/USDT', 'binance', 'paper_test', '{}', 10000, 0, 0, 0, 0, 0, 0, 1, 1, 1)`,
+    ).run();
+
+    const bot = { id: 'cc-bp-a-ky-btc', pair: 'BTC/USDT', capital_allocated: 10000 };
+    const stateStore = { positions: {}, lastSlAtMs: {} };
+    const haltedState = mapWarPostureToTradingState('AN_BINH');
+    assert.equal(haltedState, 'HALTED');
+
+    // New entry blocked under HALTED
+    const blockedOpen = recordPaperExecution(db, {
+      bot,
+      signal: { action: 'open_perp', side: 'long', qty: 0.1, feeRate: 0.0005, stopPrice: 48000, tradingState: haltedState },
+      ticker: { last: 50000, perpBid: 49995, perpAsk: 50005, perpLast: 50000 },
+      stateStore,
+    });
+    assert.equal(blockedOpen.blocked, true);
+    assert.equal(blockedOpen.reason, 'TRADING_STATE_HALTED');
+
+    // Open under CHINH_CHIEN (ACTIVE) succeeds
+    const activeState = mapWarPostureToTradingState('CHINH_CHIEN');
+    const openRes = recordPaperExecution(db, {
+      bot,
+      signal: { action: 'open_perp', side: 'long', qty: 0.1, feeRate: 0.0005, stopPrice: 48000, tradingState: activeState, reason: 'open-active' },
+      ticker: { last: 50000, perpBid: 49995, perpAsk: 50005, perpLast: 50000 },
+      stateStore,
+    });
+    assert.equal(openRes.blocked, undefined);
+    assert.ok(stateStore.positions[bot.id]);
+
+    // Housekeeping accrue_funding & update_trail allowed under HALTED
+    const fundRes = recordPaperExecution(db, {
+      bot,
+      signal: { action: 'accrue_funding', paymentUsd: -1.25, nextFundingMs: 9_999_999_999_999, tradingState: haltedState, reason: 'fund-halted' },
+      ticker: { last: 49500, perpLast: 49500 },
+      stateStore,
+    });
+    assert.equal(fundRes.blocked, undefined);
+    assert.equal(fundRes.realizedDelta, -1.25);
+    assert.equal(stateStore.positions[bot.id].nextFundingMs, 9_999_999_999_999);
+
+    const trailRes = recordPaperExecution(db, {
+      bot,
+      signal: { action: 'update_trail', extremePrice: 51000, stopPrice: 48500, tradingState: haltedState },
+      ticker: { last: 51000, perpLast: 51000 },
+      stateStore,
+    });
+    assert.equal(trailRes.blocked, undefined);
+    assert.equal(stateStore.positions[bot.id].stopPrice, 48500);
+
+    // Stop-loss close_perp (reduceOnly) allowed under HALTED
+    const closeRes = recordPaperExecution(db, {
+      bot,
+      signal: { action: 'close_perp', side: 'long', qty: 0.1, feeRate: 0.0005, isStopLoss: true, tradingState: haltedState, reason: 'sl-under-halted' },
+      ticker: { last: 48000, perpBid: 47995, perpAsk: 48005, perpLast: 48000 },
+      stateStore,
+    });
+    assert.equal(closeRes.blocked, undefined);
+    assert.equal(stateStore.positions[bot.id], undefined);
+    assert.ok(stateStore.lastSlAtMs[bot.id] > 0);
+  } finally {
+    db.close();
+  }
+
+  // 4. Overdue nextFundingMs must NEVER starve stop-loss evaluation in selectBotTickSignal
+  const candles = Array.from({ length: 65 }, (_, i) => {
+    const base = 100 + i * 0.4;
+    return { openTime: i * 14_400_000, open: base, high: base + 1.5, low: base - 1.5, close: base + 0.4, volume: 1000 };
+  });
+  const wpActive = computeCexWarPosture({ equityUsd: 10000, peakEquityUsd: 10000, equityAtUtcMidnight: 10000 });
+  const nowMs = 1_700_000_000_000;
+  const overduePos = {
+    mode: 'perp',
+    side: 'long',
+    qty: 10,
+    avgEntry: 130,
+    stopPrice: 124,
+    extremePrice: 132,
+    nextFundingMs: nowMs - 60_000, // overdue!
+  };
+
+  // Price breached stopPrice (122 <= 124) while funding is overdue -> must return close_perp (SL), NOT accrue_funding
+  const slSig = selectBotTickSignal({
+    role: 'ky_perp_2way_4h',
+    cfg: {},
+    bot: { id: 'cc-bp-a-ky-btc', capital_allocated: 10000 },
+    ticker: { venue: 'binance', last: 122, perpLast: 122, fundingRate8h: 0.0001, annualCarryBps: 100 },
+    candles4h: candles,
+    recentCarryBps: [],
+    terrain: { terrain: 'THONG_DIA', breakoutDir: 'long' },
+    fiveSpies: { score: 3, spiesAligned: [] },
+    warPosture: wpActive,
+    pos: overduePos,
+    botEquity: 10000,
+    onClosedBar: false,
+    nowMs,
+  });
+  assert.equal(slSig?.action, 'close_perp');
+  assert.equal(slSig?.isStopLoss, true);
+
+  // Price safely above stopPrice (131 > 124) while funding is overdue -> emits accrue_funding
+  const fundingSig = selectBotTickSignal({
+    role: 'ky_perp_2way_4h',
+    cfg: {},
+    bot: { id: 'cc-bp-a-ky-btc', capital_allocated: 10000 },
+    ticker: { venue: 'binance', last: 131, perpLast: 131, fundingRate8h: 0.0001, annualCarryBps: 100 },
+    candles4h: candles,
+    recentCarryBps: [],
+    terrain: { terrain: 'THONG_DIA', breakoutDir: 'long' },
+    fiveSpies: { score: 3, spiesAligned: [] },
+    warPosture: wpActive,
+    pos: overduePos,
+    botEquity: 10000,
+    onClosedBar: false,
+    nowMs,
+  });
+  assert.equal(fundingSig?.action, 'accrue_funding');
+  assert.ok(fundingSig.nextFundingMs > nowMs);
 });
 

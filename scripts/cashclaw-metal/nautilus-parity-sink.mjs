@@ -42,17 +42,34 @@ export function computeMetalRunEventHash(event) {
 
 export function mapWarPostureToTradingState(posture) {
   const normalized = String(posture ?? '').trim().toUpperCase();
-  if (normalized === 'TIEN_BINH' || normalized === 'TAN_CONG' || normalized === 'ACTIVE') return 'ACTIVE';
-  if (normalized === 'THU_BINH' || normalized === 'REDUCING') return 'REDUCING';
+  if (
+    normalized === 'TONG_CONG' ||
+    normalized === 'CHINH_CHIEN' ||
+    normalized === 'TIEN_BINH' ||
+    normalized === 'TAN_CONG' ||
+    normalized === 'ACTIVE'
+  ) {
+    return 'ACTIVE';
+  }
+  if (normalized === 'PHONG_NGU' || normalized === 'THU_BINH' || normalized === 'REDUCING') {
+    return 'REDUCING';
+  }
+  if (normalized === 'AN_BINH' || normalized === 'HALTED') {
+    return 'HALTED';
+  }
   return 'HALTED';
 }
 
 export function evaluateMetalTradingStateGate(tradingState, reduceOnly) {
   if (tradingState === 'ACTIVE') return { allowed: true, reason: 'TRADING_STATE_ACTIVE' };
+  if (reduceOnly) {
+    return {
+      allowed: true,
+      reason: tradingState === 'REDUCING' ? 'TRADING_STATE_REDUCING_ALLOWED' : 'TRADING_STATE_HALTED_REDUCE_ONLY_ALLOWED',
+    };
+  }
   if (tradingState === 'REDUCING') {
-    return reduceOnly
-      ? { allowed: true, reason: 'TRADING_STATE_REDUCING_ALLOWED' }
-      : { allowed: false, reason: 'TRADING_STATE_REDUCING_ONLY' };
+    return { allowed: false, reason: 'TRADING_STATE_REDUCING_ONLY' };
   }
   return { allowed: false, reason: 'TRADING_STATE_HALTED' };
 }
