@@ -7,9 +7,10 @@
  * Zero npm runtime dependencies. Zero hardcoded machine paths (env-overridable).
  *
  * Two-layer posture:
- *   - LLM plane: ATTACH to a running PolyKit `llama serve :8090` when present (never spawn a
- *     second ~23 GB resident model on a 64 GB Mac); standalone-boot :8090 only as fallback.
- *     `stop` touches :8090 only when CashClaw booted it (PID ownership lockfile).
+ *   - LLM plane: ATTACH to a running QuantKit `llama serve :8090` when present (never spawn a
+ *     second ~23 GB resident model on a 64 GB Mac). Attach-only: CashClaw does NOT spawn its own
+ *     llama on :8090 and does NOT spawn its own gateway on :8093. It attaches to the shared
+ *     QuantKit llama on :8090 and the shared gateway on :8091 using the shared canonical api-key.
  *   - App plane: `opennextjs-cloudflare preview` on :8787 with local Miniflare D1
  *     (`.wrangler/state/v3/d1/`), plus a 24/7 local cron ticker driving `scheduled()`
  *     in-process (the built opennext worker exports fetch only — no `scheduled` handler).
@@ -17,8 +18,8 @@
  * Commands:
  *   cashclaw-metal doctor [--json]        Hardware, binaries, model, D1 state, ports, attach detection
  *   cashclaw-metal setup                  Provision state dirs, Spotlight guards, API key, kit, launchd agent
- *   cashclaw-metal start [--backend-only] Boot gateway (:8093) + app (:8787) + ticker; attach-or-boot :8090
- *                                         --backend-only: ensure :8090 is up (boot if down), skip the rest
+ *   cashclaw-metal start [--backend-only] Attach to QuantKit llama :8090 + gateway :8091; boot app (:8787) + ticker
+ *                                         --backend-only: ensure :8090 backend is attached (skip the rest)
  *                                         (this is the gateway's automatic wake path)
  *   cashclaw-metal stop                   Bootout launchd agent; stop ticker/app/gateway; :8090 only if booted
  *   cashclaw-metal restart                stop + start
@@ -27,12 +28,12 @@
  *   cashclaw-metal d1 migrate|preflight|status
  *   cashclaw-metal gate                   npm run quality:gate
  *   cashclaw-metal bench [--runs=N] [--max-tokens=N]
- *                                         TTFT + decode tok/s benchmark through gateway :8093
+ *                                         TTFT + decode tok/s benchmark through gateway :8091
  *   cashclaw-metal supervise              (launchd-only) keep the stack alive; never run by hand
  *   cashclaw-metal ui                     Open the local app on :8787
  *
  * Env overrides: CASHCLAW_DATA_HOME, CASHCLAW_STATE_DIR, CASHCLAW_REPO_ROOT, CASHCLAW_BIN_DIR,
- *   CASHCLAW_PORT (llama, default 8090), CASHCLAW_GATEWAY_PORT (default 8093),
+ *   CASHCLAW_PORT (llama/backend, default 8090), CASHCLAW_GATEWAY_PORT (default 8091),
  *   CASHCLAW_APP_PORT (default 8787), CASHCLAW_MODEL_PATH, CASHCLAW_MODEL_DIR,
  *   CASHCLAW_JINJA_PATH, CASHCLAW_LLAMA_BIN, CASHCLAW_THERMAL_PROFILE, CASHCLAW_MODEL_QUANT,
  *   CASHCLAW_REMOTE_URL, CASHCLAW_D1_SQLITE.
@@ -100,7 +101,7 @@ function resolveConfig() {
     stateDir,
     binDir,
     backendPort: Number(process.env.CASHCLAW_PORT) || 8090,
-    gatewayPort: Number(process.env.CASHCLAW_GATEWAY_PORT) || 8093,
+    gatewayPort: Number(process.env.CASHCLAW_GATEWAY_PORT) || 8091,
     appPort: Number(process.env.CASHCLAW_APP_PORT) || 8787,
     apiKeyFile: path.join(dataHome, 'api-key.secret'),
     // PolyKit runs llama with --api-key-file pointing at its own secret; when attached we
@@ -1049,12 +1050,10 @@ async function cmdStart(cfg, opts = {}) {
       );
     }
     if (backend.mode === 'down') {
-      // --backend-only means "ensure the backend is up (boot it if down), skip
-      // gateway/app/ticker" — this IS the gateway's wake path, so it must boot
-      // a down backend, not throw (finding 5).
-      pid = await bootBackend(cfg);
-      backend.mode = 'booted';
-      backend.pid = pid;
+      // Attach-only: never spawn a second llama on :8090. The shared QuantKit
+      // backend owns :8090; CashClaw only attaches. Log and continue — the
+      // gateway will surface the backend as down to the operator.
+      console.log(`[cashclaw-metal] backend :${cfg.backendPort} down — attach-only, not booting llama`);
     } else {
       console.log(
         `[cashclaw-metal] backend ${backend.mode} on :${cfg.backendPort} (pid ${backend.pid}, RSS ${backend.rssGb.toFixed(1)} GB, healthy=${backend.healthy}) — not spawning a second model`,
@@ -1065,7 +1064,7 @@ async function cmdStart(cfg, opts = {}) {
       return;
     }
 
-    const upstreamTokenFile = upstreamTokenFileFor(cfg, backend.mode === 'down' ? 'booted' : backend.mode);
+    const upstreamTokenFile = upstreamTokenFileFor(cfg, backend.mode);
     const withApp = isAppPlaneEnabled(opts);
     await startGateway(cfg, upstreamTokenFile);
     if (withApp) {
@@ -1108,18 +1107,18 @@ async function cmdSupervise(cfg) {
   };
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
-  console.log(`[cashclaw-metal] supervise loop started (pid ${process.pid}, check every 30s)`);
+  console.log(`[cashclaw-metal] supervise loop started (pid ${process.pid}, attach-only check every 30s)`);
   try {
     while (!stopping) {
       try {
         const backend = await detectBackendMode(cfg);
         if (backend.mode === 'unknown') {
           console.error('[cashclaw-metal] supervise: backend state unknown (ps failed) — skipping iteration');
+        } else if (backend.mode === 'down') {
+          // Attach-only: never spawn a second llama on :8090. If the shared
+          // QuantKit backend is down, log and wait — do not boot.
+          console.log(`[cashclaw-metal] supervise: backend :${cfg.backendPort} down — attach-only, not booting llama`);
         } else {
-          if (backend.mode === 'down') {
-            console.log(`[cashclaw-metal] supervise: backend :${cfg.backendPort} down — booting own llama`);
-            await bootBackend(cfg);
-          }
           if (stopping) continue;
           const mode = (await detectBackendMode(cfg)).mode;
           const upstreamTokenFile = upstreamTokenFileFor(cfg, mode);
@@ -1869,7 +1868,7 @@ function cmdGate(cfg) {
 }
 
 // ---------------------------------------------------------------------------
-// bench — TTFT + decode tok/s through the local gateway (:8093 -> :8090)
+// bench — TTFT + decode tok/s through the local gateway (:8091 -> :8090)
 // ---------------------------------------------------------------------------
 async function benchOnce(cfg, token, maxTokens) {
   const t0 = performance.now();
@@ -2022,7 +2021,7 @@ Commands:
   d1 migrate|preflight|status
   gate                npm run quality:gate
   bench [--runs=N] [--max-tokens=N]
-                      TTFT + decode tok/s benchmark through gateway :8093
+                      TTFT + decode tok/s benchmark through gateway :8091
   supervise           (launchd) keep backend/gateway/app/ticker alive; do not run by hand
   ui                  Open the local app on :8787`);
 }
