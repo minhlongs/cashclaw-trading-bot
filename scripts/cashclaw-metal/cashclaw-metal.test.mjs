@@ -8,6 +8,14 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { computeMetalServerPlan } from './hardware-profile.mjs';
 import { createMetalGatewayServer } from './metal-gateway.mjs';
+import { renderCashClawTopHud, readD1CockpitSnapshot } from './hud/cc-top-hud.mjs';
+import { seedPaperBots } from './seed-paper-bots.mjs';
+import { parseRegimeJson, recordPaperExecution, computePositionMtmUsd } from './paper-bot-daemon.mjs';
+import { computeCexWarPosture, computeHonestFillPrice, getVip0Fees, getNextFundingSettlementMs, AN_BINH_COOLDOWN_MS } from './binh-phap/cex-war-posture.mjs';
+import { classifyCexTerrain, evaluateCexFiveSpies } from './binh-phap/cex-terrain-spies.mjs';
+import { evaluateChinhCarry2Leg, evaluateKyPerp2Way4h } from './binh-phap/cex-ky-chinh-strategies.mjs';
+import { buildVolTargetedPortfolio, runCrossExchangePerpArb, runKyMakerChaseBacktest } from './backtest-v3-breadth.mjs';
+import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATUSLINE = path.join(__dirname, 'hud', 'cc-statusline.sh');
@@ -139,5 +147,325 @@ test('cc-statusline.sh renders fallback, fresh HUD, and STALE / GW STALE detecti
     assert.match(stale, /\[GW STALE\]/);
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test('cashclaw-metal defaults to Terminal-Only (0 local :8787 web server unless --with-app) and supports hud --watch', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'cashclaw-metal.mjs'), 'utf8');
+  assert.match(src, /function isAppPlaneEnabled\(opts = \{\}\)/);
+  assert.match(src, /if \(withApp\)\s*\{\s*await startApp\(cfg\);/);
+  assert.match(src, /if \(isAppPlaneEnabled\(\)\)\s*\{\s*await startApp\(cfg, \{ quiet: true \}\);/);
+  assert.match(src, /withApp: rest\.includes\('--with-app'\)/);
+  assert.match(src, /watch: rest\.includes\('--watch'\)/);
+  assert.match(src, /appTag = s\.app\.up \? 'up' : isAppPlaneEnabled\(\) \? 'dn' : 'off'/);
+  assert.match(src, /process\.stdin\.removeListener\('data', onData\)/);
+  assert.match(src, /finally\s*\{\s*restoreTty\(\);/);
+
+  const frame = renderCashClawTopHud({
+    status: {
+      backend: { mode: 'attached', port: 8090, pid: 1234, rssGb: 5.8 },
+      gateway: { up: true, port: 8093, metrics: { requestsTotal: 12, status429: 0, status503: 0, status504: 0 } },
+      ticker: { alive: true, pid: 5678, heartbeat: { lastTickMs: Date.now() - 5000, ticks: 9, failures: 0 } },
+      d1: { ok: true, tables: 35 },
+      launchd: { loaded: true },
+    },
+    d1Snap: { ok: true, bots: [], positions: [], activeBots: 0, totalBots: 0, openPositions: 0, totalTrades: 0, realizedPnl: 0, openCircuitBreakers: 0, leases: 1 },
+    logLines: ['[ticker] tick #9 ok elapsedMs=1'],
+    columns: 108,
+    rows: 30,
+  });
+  assert.match(frame, /CASHCLAW DESK/);
+  assert.match(frame, /TERMINAL-ONLY/);
+  assert.match(frame, /ACTIVE BOTS/);
+  assert.match(frame, /PAPER LEDGER POSITIONS/);
+  assert.match(frame, /LIVE CRON \/ EVENT TAPE/);
+  assert.doesNotMatch(frame, /app\s+DOWN/);
+});
+
+test('seedPaperBots seeds Binh Phap Profile A/B idempotently, retires legacy scalpers, and HUD reads active bots', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-seed-test-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, display_name TEXT, locale TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, user_id TEXT, name TEXT, strategy TEXT, pair TEXT, exchange TEXT,
+        status TEXT CHECK (status IN ('draft','paper_test','live_running','paused','error','stopped')),
+        config_json TEXT, capital_allocated REAL, capital_used REAL, total_pnl REAL,
+        win_count INTEGER, loss_count INTEGER, max_drawdown REAL, total_trades INTEGER,
+        started_at INTEGER, created_at INTEGER, updated_at INTEGER
+      );
+      CREATE TABLE paper_ledger_positions (
+        bot_id TEXT NOT NULL, symbol TEXT NOT NULL, signed_qty_base INTEGER NOT NULL,
+        open_notional_micro_usd INTEGER NOT NULL, open_margin_micro_usd INTEGER NOT NULL,
+        fencing_token INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, symbol)
+      ) STRICT;
+      CREATE TABLE trades (id TEXT PRIMARY KEY, bot_id TEXT, pnl REAL);
+      INSERT INTO users VALUES ('usr_local_paper','a@b','Desk','vi',1,1);
+      INSERT INTO bots VALUES ('cc-b-grid-eth','usr_local_paper','Legacy Grid','grid','ETH/USDT','okx','paper_test','{}',10000,800,0,0,0,0,1,1,1,1);
+      INSERT INTO paper_ledger_positions VALUES ('cc-b-grid-eth','ETH/USDT',500000,800000000,800000000,1,1);
+    `);
+    db.close();
+
+    const firstA = seedPaperBots(dbPath, 'A');
+    assert.equal(firstA.profile, 'A');
+    assert.equal(firstA.retiredLegacy, 1);
+    assert.equal(firstA.seeded.length, 6);
+    assert.equal(firstA.seeded.every((s) => s.inserted), true);
+
+    const secondA = seedPaperBots(dbPath, 'A');
+    assert.equal(secondA.seeded.every((s) => s.inserted === false), true);
+
+    const snap = readD1CockpitSnapshot(dbPath);
+    assert.equal(snap.ok, true);
+    assert.equal(snap.activeBots, 6);
+    assert.equal(snap.openPositions, 0);
+
+    const firstB = seedPaperBots(dbPath, 'B');
+    assert.equal(firstB.profile, 'B');
+    assert.equal(firstB.seeded.length, 6);
+    assert.throws(() => seedPaperBots(dbPath, 'Z'), /Unknown paper bot profile/);
+
+    // Verify v3 dynamic-entry timestamped portfolio (late-listed coin must NOT truncate older history)
+    const baseTs = Date.UTC(2022, 0, 1);
+    const longCurve = Array.from({ length: 300 }, (_, idx) => ({ ts: baseTs + idx * 14_400_000, eq: 10_000 * (1 + idx * 0.0005) }));
+    const lateCurve = Array.from({ length: 220 }, (_, idx) => ({ ts: baseTs + (idx + 80) * 14_400_000, eq: 10_000 * (1 + idx * 0.0003) }));
+    const vt = buildVolTargetedPortfolio([longCurve, lateCurve], { name: 'test-vt', targetVolAnnual: 0.10, maxLeverage: 2.0 });
+    assert.equal(vt.bars, 300); // Zero truncation of the 80 earlier bars
+    assert.ok(vt.netRetPct > 0);
+    assert.ok(vt.inMktPct > 90);
+
+    // Verify v3 Cross-Exchange Perp-Perp Arb ignores 4H off-boundary collisions, closes open pos at end, and computes excessSharpe
+    const H8 = 28_800_000;
+    const crossArb = runCrossExchangePerpArb({
+      binanceFunding: [
+        { fundingTime: H8 * 1, fundingRate: 0.0015 },
+        { fundingTime: H8 * 1 + 14_400_000, fundingRate: 0.0050 }, // 4H off-boundary must be ignored
+        { fundingTime: H8 * 2, fundingRate: 0.0015 },
+        { fundingTime: H8 * 3, fundingRate: 0.0015 },
+        { fundingTime: H8 * 4, fundingRate: 0.0015 }, // stays open -> closed at end
+      ],
+      okxFunding: [
+        { fundingTime: H8 * 1, fundingRate: 0.0001 },
+        { fundingTime: H8 * 2, fundingRate: 0.0001 },
+        { fundingTime: H8 * 3, fundingRate: 0.0001 },
+        { fundingTime: H8 * 4, fundingRate: 0.0001 },
+      ],
+    });
+    assert.equal(crossArb.periods8h, 2);
+    assert.equal(crossArb.trades, 1);
+    assert.ok(crossArb.feesUsd > 0);
+    assert.ok(Number.isFinite(crossArb.excessSharpe));
+
+    // Verify runKyMakerChaseBacktest runs cleanly on synthetic candles and returns timestampedCurve
+    const synthPerp = Array.from({ length: 270 }, (_, idx) => {
+      const c = 100 + (idx > 255 ? (idx - 255) * 2.5 : Math.sin(idx / 5));
+      return { openTime: baseTs + idx * 14_400_000, open: c - 0.2, high: c + 0.5, low: c - 0.5, close: c, volume: 1000 };
+    });
+    const km = runKyMakerChaseBacktest({ perpCandles: synthPerp, fundingEvents: [] });
+    assert.equal(km.timestampedCurve.length, 20);
+    assert.ok(Number.isFinite(km.summary.netSharpe));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Binh Phap v2 WarPosture 72h recovery, Orthogonal 5-Spy, Chinh 2-Leg persistence, and Ky Perp 2-Way intrabar SL', () => {
+  assert.deepEqual(
+    parseRegimeJson('```json\n{"regime":"trending","confidence":0.82,"note":"strong momentum"}\n```'),
+    { regime: 'trending', confidence: 0.82, note: 'strong momentum' },
+  );
+  assert.equal(parseRegimeJson('{"regime":"invalid_mode"}'), null);
+
+  // Honest VIP-0 fill prices cross ask/bid + slippage
+  const buyFill = computeHonestFillPrice({ side: 'buy', bid: 100, ask: 100.1, last: 100.05, slippageBps: 5 });
+  const sellFill = computeHonestFillPrice({ side: 'sell', bid: 100, ask: 100.1, last: 100.05, slippageBps: 5 });
+  assert.ok(buyFill > 100.1);
+  assert.ok(sellFill < 100);
+  assert.equal(getVip0Fees('binance').perpTaker, 0.0005);
+
+  // Exact 00/08/16 UTC funding boundary
+  const t0 = Date.UTC(2026, 5, 1, 7, 59, 0);
+  assert.equal(getNextFundingSettlementMs(t0), Date.UTC(2026, 5, 1, 8, 0, 0));
+
+  // WarPosture Hard Kill-Switch + deadlock-free 72h recovery
+  const wpKill = computeCexWarPosture({ equityUsd: 9600, peakEquityUsd: 10000, equityAtUtcMidnight: 10000, nowMs: 1_000_000 });
+  assert.equal(wpKill.mode, 'AN_BINH');
+  assert.equal(wpKill.killSwitchTriggered, true);
+  assert.equal(wpKill.flattenAll, true);
+  assert.equal(wpKill.anBinhUntilMs, 1_000_000 + AN_BINH_COOLDOWN_MS);
+
+  const wpRecover = computeCexWarPosture({
+    equityUsd: 8800,
+    peakEquityUsd: 10000,
+    equityAtUtcMidnight: 8800,
+    anBinhUntilMs: wpKill.anBinhUntilMs,
+    nowMs: wpKill.anBinhUntilMs + 1000,
+  });
+  assert.equal(wpRecover.mode, 'PHONG_NGU');
+  assert.equal(wpRecover.rebasePeak, true);
+  assert.equal(wpRecover.allowNewEntries, true);
+  assert.equal(wpRecover.sizeMultiplier, 0.5);
+
+  const wpNormal = computeCexWarPosture({ equityUsd: 10000, peakEquityUsd: 10000, equityAtUtcMidnight: 10000 });
+  assert.equal(wpNormal.mode, 'CHINH_CHIEN');
+
+  // Chinh Binh requires 3-period persistence (single spike blocked!)
+  const singleSpike = evaluateChinhCarry2Leg({
+    cfg: { carryHurdleBps: 1500 },
+    ticker: { venue: 'binance', last: 60, perpLast: 60.02, annualCarryBps: 2000 },
+    recentCarryBps: [2000],
+    terrain: { terrain: 'TRANH_DIA' },
+    warPosture: wpNormal,
+    position: null,
+  });
+  assert.equal(singleSpike, null);
+
+  const persistentCarry = evaluateChinhCarry2Leg({
+    cfg: { carryHurdleBps: 1500 },
+    ticker: { venue: 'binance', last: 60, perpLast: 60.02, annualCarryBps: 1850 },
+    recentCarryBps: [1600, 1750, 1850],
+    terrain: { terrain: 'TRANH_DIA' },
+    warPosture: wpNormal,
+    position: null,
+  });
+  assert.equal(persistentCarry?.action, 'open_2leg');
+
+  // computePositionMtmUsd uses real perpBid/perpAsk and does NOT double-count accruedFundingUsd
+  const mtm2Leg = computePositionMtmUsd(
+    { mode: '2leg', qty: 10, spotEntry: 100, perpEntry: 100.1, accruedFundingUsd: 50 },
+    { bid: 101, ask: 101.1, last: 101.05, perpBid: 101, perpAsk: 101.1 },
+  );
+  assert.ok(Math.abs(mtm2Leg) < 5);
+
+  // Synthetic 65-bar 4h uptrend + breakout -> THONG_DIA (long) + Orthogonal 5-Spy (NO free singleVenue point!)
+  const candles = [];
+  for (let i = 0; i < 65; i += 1) {
+    const base = 100 + i * 0.4;
+    candles.push({ openTime: i * 14400_000, open: base, high: base + 1.5, low: base - 1.5, close: base + 0.4, volume: 1000 });
+  }
+  candles.push({ openTime: 65 * 14400_000, open: 126, high: 132, low: 125.5, close: 131.5, volume: 1800 });
+
+  const ter = classifyCexTerrain({ candles4h: candles, spreadBps: 2, annualCarryBps: 200 });
+  assert.equal(ter.terrain, 'THONG_DIA');
+  assert.equal(ter.breakoutDir, 'long');
+  const spiesNoCross = evaluateCexFiveSpies({ candles4h: candles, direction: 'long', lastPrice: 131.5, annualCarryBps: 200, crossVenueMid: null, qwenRegime: 'ranging' });
+  assert.equal(spiesNoCross.spiesAligned.includes('singleVenue'), false);
+  assert.equal(spiesNoCross.spiesAligned.includes('htf1dTrend'), true);
+  assert.equal(spiesNoCross.spiesAligned.includes('closedVolExp'), true);
+
+  const kyLong = evaluateKyPerp2Way4h({
+    ticker: { venue: 'binance', last: 131.5, perpLast: 131.5, annualCarryBps: 200 },
+    candles4h: candles,
+    terrain: ter,
+    fiveSpies: spiesNoCross,
+    warPosture: wpNormal,
+    position: null,
+    lastSlAtMs: 0,
+    nowMs: 100_000_000,
+    onClosedBar: true,
+  });
+  assert.equal(kyLong?.action, 'open_perp');
+  assert.equal(kyLong?.side, 'long');
+
+  // Intrabar SL triggers on bar.low <= stopPrice even when close is above stopPrice
+  const intrabarSl = evaluateKyPerp2Way4h({
+    ticker: { venue: 'binance', last: 130, perpLast: 130, barOpen: 129 },
+    candles4h: candles,
+    terrain: ter,
+    fiveSpies: spiesNoCross,
+    warPosture: wpNormal,
+    position: { mode: 'perp', side: 'long', qty: 10, avgEntry: 131.5, stopPrice: 124, extremePrice: 132 },
+    onClosedBar: false,
+    intrabarLow: 122.5,
+    intrabarHigh: 131,
+  });
+  assert.equal(intrabarSl?.action, 'close_perp');
+  assert.equal(intrabarSl?.exitPriceOverride, 124);
+
+  // HUD renders WarPosture + Terrain + MTM + MaxDD + REG
+  const hud = renderCashClawTopHud({
+    status: { backend: { mode: 'attached', port: 8090, pid: 1, rssGb: 5.5 }, gateway: { up: true, port: 8093, metrics: { requestsTotal: 2 } }, ticker: { alive: true, pid: 2, heartbeat: { ticks: 3, consecutiveFailures: 0, posture: 'CHINH_CHIEN' } }, d1: { ok: true, tables: 35 } },
+    d1Snap: {
+      ok: true,
+      bots: [{ id: 'cc-bp-a-chinh-sol', name: 'ChinhBinh SOL 2Leg', strategy: 'h3_maker', pair: 'SOL/USDT', status: 'paper_test', capital_allocated: 10000, total_pnl: 1.25, max_drawdown: 1.2, total_trades: 2 }],
+      positions: [{ bot_id: 'cc-bp-a-chinh-sol', symbol: 'SOL/USDT', signed_qty_base: 12_500_000, open_notional_micro_usd: 1_200_000_000, open_margin_micro_usd: 2_400_000_000 }],
+      activeBots: 1,
+      totalBots: 1,
+      openPositions: 1,
+      totalTrades: 2,
+      realizedPnl: 1.25,
+      openCircuitBreakers: 0,
+      leases: 1,
+    },
+    regimeInfo: { regime: 'ranging', confidence: 0.78 },
+    binhPhap: { posture: 'CHINH_CHIEN', openMtmUsd: 14.5, mtmDdPct: 1.2, bots: [{ id: 'cc-bp-a-chinh-sol', terrain: 'TRANH_DIA', spies: '4/5' }] },
+  });
+  assert.match(hud, /CHINH_CHIEN/);
+  assert.match(hud, /TRANH_DIA/);
+  assert.match(hud, /REG:RANGING\(0\.78\)/);
+  assert.match(hud, /12\.5000/);
+});
+
+test('recordPaperExecution atomically persists 2-leg carry and Perp 2-Way (long/short) with rollback on invalid input', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-exec-test-'));
+  const dbPath = path.join(tmpDir, 'exec.sqlite');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, display_name TEXT, locale TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, user_id TEXT, name TEXT, strategy TEXT, pair TEXT, exchange TEXT,
+        status TEXT CHECK (status IN ('draft','paper_test','live_running','paused','error','stopped')),
+        config_json TEXT, capital_allocated REAL, capital_used REAL CHECK (capital_used >= 0),
+        total_pnl REAL, win_count INTEGER, loss_count INTEGER, max_drawdown REAL, total_trades INTEGER,
+        started_at INTEGER, last_order_at INTEGER, last_tick_at INTEGER, created_at INTEGER, updated_at INTEGER
+      );
+      CREATE TABLE trades (
+        id TEXT PRIMARY KEY, bot_id TEXT, pair TEXT, side TEXT CHECK (side IN ('buy','sell')),
+        entry_price REAL, exit_price REAL, quantity REAL, pnl REAL, fee REAL,
+        status TEXT CHECK (status IN ('open','filled','cancelled','failed')),
+        opened_at INTEGER, closed_at INTEGER, created_at INTEGER
+      );
+      CREATE TABLE paper_ledger_positions (
+        bot_id TEXT NOT NULL, symbol TEXT NOT NULL, signed_qty_base INTEGER NOT NULL,
+        open_notional_micro_usd INTEGER NOT NULL CHECK (open_notional_micro_usd >= 0),
+        open_margin_micro_usd INTEGER NOT NULL CHECK (open_margin_micro_usd >= 0),
+        fencing_token INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (bot_id, symbol)
+      ) STRICT;
+    `);
+    db.close();
+
+    seedPaperBots(dbPath, 'A');
+    const db2 = new DatabaseSync(dbPath);
+    try {
+      const stateStore = { positions: {}, lastSlAtMs: {} };
+      const bot2Leg = { id: 'cc-bp-a-chinh-sol', pair: 'SOL/USDT' };
+      const ticker = { bid: 99.95, ask: 100.05, last: 100, perpBid: 100.05, perpAsk: 100.15, perpLast: 100.1 };
+
+      // 1. Open 2-leg carry + accrue UTC funding + close -> win_count=1 when funding beats fees
+      recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'open_2leg', qty: 10, marginUsd: 1000, spotFeeRate: 0.001, perpFeeRate: 0.0005, nextFundingMs: 1000, reason: 'test-2leg' }, ticker, slippageBps: 2, stateStore });
+      assert.equal(stateStore.positions[bot2Leg.id].mode, '2leg');
+      recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'accrue_funding', paymentUsd: 12.5, nextFundingMs: 2000, reason: 'test-fund' }, ticker, slippageBps: 2, stateStore });
+      recordPaperExecution(db2, { bot: bot2Leg, signal: { action: 'close_2leg', qty: 10, spotFeeRate: 0.001, perpFeeRate: 0.0005, reason: 'test-close' }, ticker, slippageBps: 2, stateStore });
+      assert.equal(stateStore.positions[bot2Leg.id], undefined);
+      assert.equal(db2.prepare('SELECT win_count FROM bots WHERE id=?').get(bot2Leg.id).win_count, 1);
+
+      // 2. Perp 2-Way short open + profitable close
+      const botKy = { id: 'cc-bp-a-ky-btc', pair: 'BTC/USDT' };
+      recordPaperExecution(db2, { bot: botKy, signal: { action: 'open_perp', side: 'short', qty: 0.1, feeRate: 0.0005, stopPrice: 49000, extremePrice: 47000, reason: 'test-short' }, ticker: { last: 47000, perpBid: 46995, perpAsk: 47005, perpLast: 47000 }, slippageBps: 2, stateStore });
+      assert.equal(stateStore.positions[botKy.id].side, 'short');
+      assert.throws(() => recordPaperExecution(db2, { bot: botKy, signal: { action: 'open_perp', side: 'long', qty: NaN, feeRate: 0.0005 }, ticker: { last: 47000, perpLast: 47000 }, stateStore }), /Invalid paper execution/);
+      recordPaperExecution(db2, { bot: botKy, signal: { action: 'close_perp', side: 'short', qty: 0.1, feeRate: 0.0005, isStopLoss: false, reason: 'test-short-tp' }, ticker: { last: 45000, perpBid: 44995, perpAsk: 45005, perpLast: 45000 }, slippageBps: 2, stateStore });
+      assert.equal(stateStore.positions[botKy.id], undefined);
+      assert.equal(db2.prepare('SELECT win_count FROM bots WHERE id=?').get(botKy.id).win_count, 1);
+    } finally {
+      db2.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -21,6 +21,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -141,6 +142,9 @@ export function createMetalGatewayServer(opts = {}) {
     opts.upstreamKeyMode ||
     (upstreamApiKeyFile && upstreamApiKeyFile !== apiKeyFile ? 'polykit' : 'own');
   const pauseAllPath = opts.pauseAllPath || '';
+  const globalKillPath = path.resolve(
+    process.env.QUANTKIT_KILL_ALL_FLAG || path.join(os.homedir(), '.local', 'share', 'quantkit', 'KILL_ALL.flag'),
+  );
   const startLockPath = opts.startLockPath || '';
   const stateDir = opts.stateDir || (pauseAllPath ? path.dirname(pauseAllPath) : '');
   const wakeCommand = opts.wakeCommand || null; // optional { bin, args, env }
@@ -215,7 +219,7 @@ export function createMetalGatewayServer(opts = {}) {
 
   const triggerBackendWake = () => {
     if (!wakeCommand || wakeInFlight) return;
-    if (pauseAllPath && fs.existsSync(pauseAllPath)) return;
+    if ((pauseAllPath && fs.existsSync(pauseAllPath)) || fs.existsSync(globalKillPath)) return;
     if (isStartLockActive(startLockPath)) return;
     const now = Date.now();
     if (now - lastWakeTs < 5000) return;
@@ -582,7 +586,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   process.on('SIGPIPE', () => {});
   const flags = parseCliFlags(process.argv.slice(2));
   const listenHost = flags['host'] || '127.0.0.1';
-  const listenPort = Number(flags['port']) || 8093;
+  const listenPort = Number(flags['port']) || 8091;
   const backendPort = Number(flags['backend-port']) || 8090;
   const apiKeyFile = flags['api-key-file'] || '';
   const upstreamApiKeyFile = flags['upstream-api-key-file'] || '';

@@ -19,6 +19,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -125,6 +126,9 @@ async function main() {
   const stateDir = path.resolve(args['state-dir'] || path.join(repoRoot, '.cashclaw-metal-state'));
   const intervalMs = Math.max(30, Number(args['interval-sec']) || 300) * 1000;
   const pauseFile = path.join(stateDir, 'pause.flag');
+  const globalKillFile = path.resolve(
+    process.env.QUANTKIT_KILL_ALL_FLAG || path.join(os.homedir(), '.local', 'share', 'quantkit', 'KILL_ALL.flag'),
+  );
 
   const hb = {
     pid: process.pid,
@@ -146,7 +150,7 @@ async function main() {
   process.on('SIGINT', stop);
 
   while (!stopping) {
-    if (fs.existsSync(pauseFile)) {
+    if (fs.existsSync(pauseFile) || fs.existsSync(globalKillFile)) {
       hb.lastStatus = 'paused';
       writeHeartbeat(stateDir, hb);
     } else {
