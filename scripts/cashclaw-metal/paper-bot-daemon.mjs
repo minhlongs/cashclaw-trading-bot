@@ -286,19 +286,81 @@ async function fetchClosed4hCandles(exchange, pair, cacheMap) {
   return cached?.candles || [];
 }
 
+let regimeJsonParseFailures = 0;
+
+// Running counter of regime-JSON parse failures. Incremented (and logged) on every
+// unparseable advisor response so the rate can be measured before/after a fix.
+export function regimeJsonParseFailureCount() {
+  return regimeJsonParseFailures;
+}
+
+function regimeParseFailure(reason) {
+  regimeJsonParseFailures += 1;
+  console.warn(`[advisor] parse failure #${regimeJsonParseFailures} (${reason}) — keeping prior regime`);
+  return null;
+}
+
+function validateRegimeObj(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return regimeParseFailure('non-object value');
+  }
+  const regime = String(obj.regime || '').trim().toLowerCase();
+  if (!VALID_REGIMES.has(regime)) {
+    return regimeParseFailure(`invalid regime: ${JSON.stringify(obj.regime)}`);
+  }
+  const rawConf = Number(obj.confidence);
+  const confidence = Math.max(0, Math.min(1, Number.isFinite(rawConf) ? rawConf : 0.5));
+  const note = String(obj.note || '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120);
+  return { regime, confidence, note };
+}
+
+// Robustly extract and validate a regime JSON object from raw model output.
+// Handles: markdown fences (```json ... ```), leading/trailing text, extra fields,
+// missing fields, out-of-range confidence, and non-object values. Fail-open: returns
+// null (caller keeps prior regime) on any unparseable input.
 export function parseRegimeJson(rawText) {
   const text = String(rawText || '').trim();
-  const match = text.match(/\{[\s\S]*\}/);
-  if (!match) return null;
+  if (!text) {
+    return regimeParseFailure('empty text');
+  }
+
+  // Strip surrounding markdown fences: ```json ... ``` or ``` ... ```
+  let candidate = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/i, '');
+
+  // Walk brace depth to capture the outermost JSON object (tolerates leading and
+  // trailing text around the object, and nested braces inside string values).
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < candidate.length; i += 1) {
+    const ch = candidate[i];
+    if (inString) {
+      if (escape) { escape = false; }
+      else if (ch === '\\') { escape = true; }
+      else if (ch === '"') { inString = false; }
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{') { if (depth === 0) start = i; depth += 1; continue; }
+    if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start !== -1) {
+        const objText = candidate.slice(start, i + 1);
+        try {
+          return validateRegimeObj(JSON.parse(objText));
+        } catch {
+          return regimeParseFailure('invalid JSON object');
+        }
+      }
+    }
+  }
+
+  // Fallback: try the whole (fence-stripped) text as JSON.
   try {
-    const obj = JSON.parse(match[0]);
-    const regime = String(obj?.regime || '').trim().toLowerCase();
-    if (!VALID_REGIMES.has(regime)) return null;
-    const confidence = Math.max(0, Math.min(1, Number(obj?.confidence ?? 0.5) || 0.5));
-    const note = String(obj?.note || '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120);
-    return { regime, confidence, note };
+    return validateRegimeObj(JSON.parse(candidate));
   } catch {
-    return null;
+    return regimeParseFailure('no JSON object found');
   }
 }
 
@@ -315,7 +377,8 @@ export const REGIME_ADVISOR_SYSTEM_PROMPT = [
 export function buildRegimeAdvisorPayload(marketSnapshot) {
   return {
     model: 'Qwen4-35B-A3B',
-    max_tokens: 160,
+    // Must exceed llama-server --reasoning-budget (256) so thinking tokens do not truncate the JSON reply.
+    max_tokens: 512,
     temperature: 0,
     system: REGIME_ADVISOR_SYSTEM_PROMPT,
     messages: [
@@ -360,7 +423,7 @@ async function runSlowLoopRegimeAdvisor({ gatewayPort, apiKeyFile, stateDir, mar
       console.warn('[advisor] fail-open (unparseable regime JSON) — keeping prior regime');
       return null;
     }
-    const out = { ...parsed, updatedAtMs: Date.now(), source: 'qwen4-8093' };
+    const out = { ...parsed, updatedAtMs: Date.now(), source: `qwen4-${gatewayPort}` };
     writeJsonAtomic(path.join(stateDir, 'regime-advisor.json'), out);
     console.log(`[advisor] Qwen4 :${gatewayPort} regime=${out.regime} conf=${out.confidence.toFixed(2)} note="${out.note}"`);
     return out;
@@ -754,7 +817,7 @@ async function main() {
   const binhPhapDbPath = resolveBinhPhapDbPath({ dbPath: args['db-path'], stateDir });
   const intervalMs = Math.max(10, Number(args['interval-sec']) || 30) * 1000;
   const advisorIntervalMs = Math.max(300, Number(args['advisor-interval-sec']) || 1200) * 1000;
-  const gatewayPort = Number(args['gateway-port'] || process.env.CASHCLAW_GATEWAY_PORT || 8093);
+  const gatewayPort = Number(args['gateway-port'] || process.env.CASHCLAW_GATEWAY_PORT || 8091);
   const apiKeyFile = args['api-key-file'] || path.join(path.dirname(stateDir), 'api-key.secret');
   const pauseFile = path.join(stateDir, 'pause.flag');
   const globalKillFile = path.resolve(

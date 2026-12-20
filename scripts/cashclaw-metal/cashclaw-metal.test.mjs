@@ -13,6 +13,7 @@ import { renderCashClawTopHud, readD1CockpitSnapshot } from './hud/cc-top-hud.mj
 import { seedPaperBots } from './seed-paper-bots.mjs';
 import {
   parseRegimeJson,
+  regimeJsonParseFailureCount,
   recordPaperExecution,
   computePositionMtmUsd,
   REGIME_ADVISOR_SYSTEM_PROMPT,
@@ -23,6 +24,9 @@ import {
 } from './paper-bot-daemon.mjs';
 import { resolveBinhPhapDbPath, openBinhPhapDb } from './binh-phap-db.mjs';
 import {
+  resolveConfig,
+  resolveGatewayMode,
+  resolveTickerApiKeyFile,
   renderLaunchAgentPlist,
   checkCloudflaredSocks5,
   emitStatusTelemetry,
@@ -709,6 +713,9 @@ test('Qwen4 regime advisor uses 100% static system prompt prefix for KV-cache hi
   assert.equal(payloadA.messages[0].content.includes('92100.5'), true);
   assert.equal(payloadB.messages[0].content.includes('185.12'), true);
   assert.notEqual(payloadA.messages[0].content, payloadB.messages[0].content);
+
+  // Token budget must exceed llama-server --reasoning-budget (256) so JSON output is not truncated
+  assert.ok(payloadA.max_tokens >= 512, `expected max_tokens >= 512, got ${payloadA.max_tokens}`);
 });
 
 test('install.sh rejects invalid CASHCLAW_RELEASE_ID and preserves prior release on same-ID reinstall', () => {
@@ -1275,4 +1282,118 @@ test('WarPosture enum mapping, HALTED reduceOnly/funding unblock, and SL priorit
   assert.equal(fundingSig?.action, 'accrue_funding');
   assert.ok(fundingSig.nextFundingMs > nowMs);
 });
+
+test('parseRegimeJson parses clean JSON without incrementing failure counter', () => {
+  const before = regimeJsonParseFailureCount();
+  const res = parseRegimeJson('{"regime":"trending","confidence":0.82,"note":"clean breakout"}');
+  assert.deepEqual(res, {
+    regime: 'trending',
+    confidence: 0.82,
+    note: 'clean breakout',
+  });
+  assert.equal(regimeJsonParseFailureCount(), before);
+});
+
+test('parseRegimeJson strips markdown code fences', () => {
+  const before = regimeJsonParseFailureCount();
+  const res = parseRegimeJson('```json\n{"regime":"ranging","confidence":0.65,"note":"sideways"}\n```');
+  assert.deepEqual(res, {
+    regime: 'ranging',
+    confidence: 0.65,
+    note: 'sideways',
+  });
+  assert.equal(regimeJsonParseFailureCount(), before);
+});
+
+test('parseRegimeJson handles nested braces inside string values', () => {
+  const before = regimeJsonParseFailureCount();
+  const res = parseRegimeJson('{"regime":"ranging","confidence":0.7,"note":"range {60000, 65000} holding"}');
+  assert.deepEqual(res, {
+    regime: 'ranging',
+    confidence: 0.7,
+    note: 'range {60000, 65000} holding',
+  });
+  assert.equal(regimeJsonParseFailureCount(), before);
+});
+
+test('parseRegimeJson extracts JSON surrounded by leading and trailing text', () => {
+  const before = regimeJsonParseFailureCount();
+  const res = parseRegimeJson(
+    'Analysis complete:\n{"regime":"high_vol_halt","confidence":0.91,"note":"vol spike"}\nStand down.',
+  );
+  assert.deepEqual(res, {
+    regime: 'high_vol_halt',
+    confidence: 0.91,
+    note: 'vol spike',
+  });
+  assert.equal(regimeJsonParseFailureCount(), before);
+});
+
+test('parseRegimeJson clamps out-of-range confidence to [0, 1]', () => {
+  const high = parseRegimeJson('{"regime":"trending","confidence":2.5,"note":"over"}');
+  assert.equal(high?.confidence, 1);
+
+  const low = parseRegimeJson('{"regime":"trending","confidence":-0.4,"note":"under"}');
+  assert.equal(low?.confidence, 0);
+});
+
+test('parseRegimeJson returns null and increments failure counter on invalid regime or non-object', () => {
+  const startCount = regimeJsonParseFailureCount();
+
+  assert.equal(parseRegimeJson('{"regime":"moonshot","confidence":0.9}'), null);
+  assert.equal(regimeJsonParseFailureCount(), startCount + 1);
+
+  assert.equal(parseRegimeJson('["trending"]'), null);
+  assert.equal(regimeJsonParseFailureCount(), startCount + 2);
+
+  assert.equal(parseRegimeJson('"trending"'), null);
+  assert.equal(regimeJsonParseFailureCount(), startCount + 3);
+
+  assert.equal(parseRegimeJson(''), null);
+  assert.equal(regimeJsonParseFailureCount(), startCount + 4);
+
+  assert.equal(parseRegimeJson('not json at all'), null);
+  assert.equal(regimeJsonParseFailureCount(), startCount + 5);
+});
+
+test('resolveConfig defaults gatewayPort to 8091 and attach-only mode is active by default', () => {
+  const cfg = resolveConfig({});
+  assert.equal(cfg.gatewayPort, 8091);
+
+  const defaultMode = resolveGatewayMode(cfg, {});
+  assert.equal(defaultMode.attachOnly, true);
+  assert.equal(defaultMode.standalone, false);
+  assert.equal(defaultMode.gatewayPort, 8091);
+
+  const standaloneMode = resolveGatewayMode(cfg, { CASHCLAW_STANDALONE_GATEWAY: '1' });
+  assert.equal(standaloneMode.attachOnly, false);
+  assert.equal(standaloneMode.standalone, true);
+  assert.equal(standaloneMode.gatewayPort, 8091);
+});
+
+test('resolveTickerApiKeyFile uses polykitApiKeyFile in attach-only :8091 mode when present', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cashclaw-metal-test-'));
+  try {
+    const ownKeyFile = path.join(tmpDir, 'cashclaw.secret');
+    const polykitKeyFile = path.join(tmpDir, 'polykit.secret');
+    const cfg = {
+      gatewayPort: 8091,
+      apiKeyFile: ownKeyFile,
+      polykitApiKeyFile: polykitKeyFile,
+    };
+
+    // Fallback to own key when polykit key does not exist yet
+    assert.equal(resolveTickerApiKeyFile(cfg, {}), ownKeyFile);
+
+    // Prefer polykit key in attach-only :8091 mode when it exists
+    fs.writeFileSync(polykitKeyFile, 'pk-test-key\n', { mode: 0o600 });
+    assert.equal(resolveTickerApiKeyFile(cfg, {}), polykitKeyFile);
+
+    // Standalone mode always uses CashClaw own key file
+    assert.equal(resolveTickerApiKeyFile(cfg, { CASHCLAW_STANDALONE_GATEWAY: '1' }), ownKeyFile);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
