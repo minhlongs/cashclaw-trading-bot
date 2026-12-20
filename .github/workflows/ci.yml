@@ -63,9 +63,7 @@ jobs:
       - name: CashClaw Metal Kit, Hooks & Python Tests
         run: |
           if ! python3 -m pytest --version >/dev/null 2>&1; then
-            python3 -m venv /tmp/pytest-venv
-            /tmp/pytest-venv/bin/pip install --quiet pytest
-            export PATH="/tmp/pytest-venv/bin:$PATH"
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-pytest
           fi
           if [ -f scripts/cashclaw-metal/cashclaw-metal.test.mjs ]; then node --test scripts/cashclaw-metal/cashclaw-metal.test.mjs; fi
           if [ -f kits/cashclaw/hooks/cc-hook-tests.sh ]; then bash kits/cashclaw/hooks/cc-hook-tests.sh; fi
