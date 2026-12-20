@@ -38,20 +38,23 @@ function timestamp(): string {
   return new Date().toISOString();
 }
 
+function writeLog(method: 'log' | 'warn' | 'error', line: string): void {
+  // eslint-disable-next-line no-console -- logger is the terminal output layer; console is intentional
+  console[method](line);
+}
+
 export function createLogger(moduleName: string) {
   const baseContext: LogContext = { module: moduleName };
 
   return {
     info: (message: string, ctx?: Partial<LogContext>) => {
       const entry: LogEntry = { timestamp: timestamp(), level: 'info', message, context: { ...baseContext, ...ctx } };
-      // eslint-disable-next-line no-console -- logger is the terminal output layer; console is intentional
-      console.log(formatLogEntry(entry));
+      writeLog('log', formatLogEntry(entry));
     },
 
     warn: (message: string, ctx?: Partial<LogContext>) => {
       const entry: LogEntry = { timestamp: timestamp(), level: 'warn', message, context: { ...baseContext, ...ctx } };
-      // eslint-disable-next-line no-console -- logger is the terminal output layer; console is intentional
-      console.warn(formatLogEntry(entry));
+      writeLog('warn', formatLogEntry(entry));
     },
 
     error: (message: string, error?: Error, ctx?: Partial<LogContext>) => {
@@ -62,15 +65,13 @@ export function createLogger(moduleName: string) {
         context: { ...baseContext, ...ctx },
         error: error ? { name: error.name, message: error.message, stack: error.stack } : undefined,
       };
-      // eslint-disable-next-line no-console -- logger is the terminal output layer; console is intentional
-      console.error(formatLogEntry(entry));
+      writeLog('error', formatLogEntry(entry));
     },
 
     debug: (message: string, ctx?: Partial<LogContext>) => {
       if (process.env.NODE_ENV === 'development') {
         const entry: LogEntry = { timestamp: timestamp(), level: 'debug', message, context: { ...baseContext, ...ctx } };
-        // eslint-disable-next-line no-console -- logger is the terminal output layer; console is intentional
-        console.log(formatLogEntry(entry));
+        writeLog('log', formatLogEntry(entry));
       }
     },
   };
