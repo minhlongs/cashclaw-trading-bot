@@ -586,7 +586,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   process.on('SIGPIPE', () => {});
   const flags = parseCliFlags(process.argv.slice(2));
   const listenHost = flags['host'] || '127.0.0.1';
-  const listenPort = Number(flags['port']) || 8093;
+  const listenPort = Number(flags['port']) || 8091;
   const backendPort = Number(flags['backend-port']) || 8090;
   const apiKeyFile = flags['api-key-file'] || '';
   const upstreamApiKeyFile = flags['upstream-api-key-file'] || '';
