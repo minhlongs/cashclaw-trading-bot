@@ -377,7 +377,8 @@ export const REGIME_ADVISOR_SYSTEM_PROMPT = [
 export function buildRegimeAdvisorPayload(marketSnapshot) {
   return {
     model: 'Qwen4-35B-A3B',
-    max_tokens: 160,
+    // Must exceed llama-server --reasoning-budget (256) so thinking tokens do not truncate the JSON reply.
+    max_tokens: 512,
     temperature: 0,
     system: REGIME_ADVISOR_SYSTEM_PROMPT,
     messages: [
@@ -422,7 +423,7 @@ async function runSlowLoopRegimeAdvisor({ gatewayPort, apiKeyFile, stateDir, mar
       console.warn('[advisor] fail-open (unparseable regime JSON) — keeping prior regime');
       return null;
     }
-    const out = { ...parsed, updatedAtMs: Date.now(), source: 'qwen4-8093' };
+    const out = { ...parsed, updatedAtMs: Date.now(), source: `qwen4-${gatewayPort}` };
     writeJsonAtomic(path.join(stateDir, 'regime-advisor.json'), out);
     console.log(`[advisor] Qwen4 :${gatewayPort} regime=${out.regime} conf=${out.confidence.toFixed(2)} note="${out.note}"`);
     return out;

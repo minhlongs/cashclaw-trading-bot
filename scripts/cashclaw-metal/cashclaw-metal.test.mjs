@@ -713,6 +713,9 @@ test('Qwen4 regime advisor uses 100% static system prompt prefix for KV-cache hi
   assert.equal(payloadA.messages[0].content.includes('92100.5'), true);
   assert.equal(payloadB.messages[0].content.includes('185.12'), true);
   assert.notEqual(payloadA.messages[0].content, payloadB.messages[0].content);
+
+  // Token budget must exceed llama-server --reasoning-budget (256) so JSON output is not truncated
+  assert.ok(payloadA.max_tokens >= 512, `expected max_tokens >= 512, got ${payloadA.max_tokens}`);
 });
 
 test('install.sh rejects invalid CASHCLAW_RELEASE_ID and preserves prior release on same-ID reinstall', () => {
