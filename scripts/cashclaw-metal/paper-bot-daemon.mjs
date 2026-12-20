@@ -308,7 +308,8 @@ function validateRegimeObj(obj) {
   if (!VALID_REGIMES.has(regime)) {
     return regimeParseFailure(`invalid regime: ${JSON.stringify(obj.regime)}`);
   }
-  const confidence = Math.max(0, Math.min(1, Number(obj.confidence ?? 0.5) || 0.5));
+  const rawConf = Number(obj.confidence);
+  const confidence = Math.max(0, Math.min(1, Number.isFinite(rawConf) ? rawConf : 0.5));
   const note = String(obj.note || '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120);
   return { regime, confidence, note };
 }
@@ -342,7 +343,7 @@ export function parseRegimeJson(rawText) {
     }
     if (ch === '"') { inString = true; continue; }
     if (ch === '{') { if (depth === 0) start = i; depth += 1; continue; }
-    if (ch === '}') {
+    if (ch === '}' && depth > 0) {
       depth -= 1;
       if (depth === 0 && start !== -1) {
         const objText = candidate.slice(start, i + 1);

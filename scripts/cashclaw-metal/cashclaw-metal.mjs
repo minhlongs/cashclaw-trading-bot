@@ -1227,11 +1227,12 @@ async function cmdSupervise(cfg) {
         const backend = await detectBackendMode(cfg);
         if (backend.mode === 'unknown') {
           console.error('[cashclaw-metal] supervise: backend state unknown (ps failed) — skipping iteration');
-        } else if (backend.mode === 'down') {
-          // Attach-only: never spawn a second llama on :8090. If the shared
-          // QuantKit backend is down, log and wait — do not boot.
-          console.log(`[cashclaw-metal] supervise: backend :${cfg.backendPort} down — attach-only, not booting llama`);
         } else {
+          if (backend.mode === 'down') {
+            // Attach-only: never spawn a second llama on :8090. Log and continue
+            // supervising app/ticker/hud so paper trading stays decoupled from LLM availability.
+            console.log(`[cashclaw-metal] supervise: backend :${cfg.backendPort} down — attach-only, not booting llama`);
+          }
           if (stopping) continue;
           const gwMode = resolveGatewayMode(cfg);
           if (gwMode.standalone) {
